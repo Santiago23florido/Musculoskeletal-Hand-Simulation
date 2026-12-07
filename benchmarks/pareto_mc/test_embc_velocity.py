@@ -14,6 +14,7 @@ from benchmarks.pareto_mc.embc_velocity import (
     DT_BATCH,
     VelocityContextHead,
     VelocityContextLikelihood,
+    _should_extract_fdsi_member,
     compute_kinematics,
     predict_velocity,
 )
@@ -139,3 +140,41 @@ def test_batched_open_loop_equals_online_streaming_head():
 
         max_diff = float(np.max(np.abs(batched - streamed)))
         assert max_diff < 1e-4, f"Streaming mismatch in {arm}: max_diff={max_diff}"
+
+
+def test_selective_zenodo_extractor_forbids_sub05_and_bulk_outputs():
+    # Allowed sub-01..03 training data & configs
+    assert _should_extract_fdsi_member(
+        "fdsi-data", "fdsi_benchmark/data/sub-01/noisy/sub-01_FDSI_ramp5s_snr20dB_emg.npz"
+    )
+    assert _should_extract_fdsi_member(
+        "fdsi-data", "fdsi_benchmark/data/sub-03/clean/sub-03_FDSI_ramp5s_spikes.npz"
+    )
+    assert _should_extract_fdsi_member(
+        "fdsi-data", "fdsi_benchmark/data/sub-02/clean/sub-02_FDSI_ramp5s_angle.npz"
+    )
+    assert _should_extract_fdsi_member(
+        "fdsi-outputs",
+        "fdsi_benchmark/outputs/calibration/sub-02/sub-02_FDSI_ramp5s_snr20dB_cbss.pkl",
+    )
+    assert _should_extract_fdsi_member(
+        "fdsi-outputs",
+        "fdsi_benchmark/outputs/adaptation/sub-01/lr_fixed/tpe_pareto/"
+        "sub-01_FDSI_ramp5s_snr20dB_adapt_lr_fixed_tpe_pareto_config.yaml",
+    )
+    # Forbidden: sub-05, sub-04, clean EMG, and multi-GB adaptation .pkl outputs
+    assert not _should_extract_fdsi_member(
+        "fdsi-data", "fdsi_benchmark/data/sub-05/noisy/sub-05_FDSI_ramp5s_snr20dB_emg.npz"
+    )
+    assert not _should_extract_fdsi_member(
+        "fdsi-outputs",
+        "fdsi_benchmark/outputs/calibration/sub-05/sub-05_FDSI_ramp5s_snr20dB_cbss.pkl",
+    )
+    assert not _should_extract_fdsi_member(
+        "fdsi-data", "fdsi_benchmark/data/sub-01/clean/sub-01_FDSI_ramp5s_emg.npz"
+    )
+    assert not _should_extract_fdsi_member(
+        "fdsi-outputs",
+        "fdsi_benchmark/outputs/adaptation/sub-01/lr_fixed/tpe_pareto/"
+        "sub-01_FDSI_ramp5s_snr20dB_adapt_lr_fixed_tpe_pareto.pkl",
+    )

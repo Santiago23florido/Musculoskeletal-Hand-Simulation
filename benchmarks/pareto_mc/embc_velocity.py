@@ -9,30 +9,40 @@ Isolates why frozen ``setrec24`` tied L2 on fast out-of-distribution ``triangula
      P3's GRU (norm 5.316), but aliases across 3-s ramp corners (wrong sign 30.8% of the
      time, magnitude 1.65x outside training).
 
-This module implements a clean 2x2 open-loop screening experiment on the exact P2 training
-and validation data (420 sub-01..03 trajectories, sub-04 validation/TPE, zero sub-05
-access) without modifying any frozen module or sealed output:
+This module implements a self-contained 2x2 factorial screening pipeline designed for HPC
+execution (Mesogip ENSTA-l40s) without modifying any frozen module or sealed output:
 
-  - ``setrec24_ref``   : frozen P2 setrec24 control (1 prev batch, legacy [q, dq_2s]).
-  - ``setrec_vel``     : 1 prev batch + causal multi-scale OLS kinematics (0.5 s & 2.0 s
-                         slopes, smooth speed, 0.3 s acceleration, asinh-compressed) fed
-                         to candidates, GRU, and zero-lag velocity-aware FiLM([h_{t-1}, kin_t]).
-  - ``setrec_attn3``   : 2 prev batches (t-2, t-1, t = 300 ms) + legacy [q, dq_2s].
-  - ``setrec_vel_attn3``: both wider attention (300 ms) and multi-scale velocity GRU/FiLM.
+  - ``setrec24_ctrl``    : exact setrec24 architecture (1 prev batch, legacy [q, dq_2s],
+                           FiLM(h_{t-1})) trained on the exact same neutral trajectories.
+  - ``setrec_vel``       : 1 prev batch + causal multi-scale OLS kinematics (0.5 s & 2.0 s
+                           slopes, smooth speed, 0.3 s acceleration, asinh-compressed) fed
+                           to candidates, GRU, and zero-lag velocity FiLM([h_{t-1}, kin_t]).
+  - ``setrec_attn3``     : 2 prev batches (t-2, t-1, t = 300 ms) + legacy [q, dq_2s].
+  - ``setrec_vel_attn3`` : both wider attention (300 ms) and multi-scale velocity GRU/FiLM.
+  - ``setrec24_ref``     : frozen P2 setrec24 reference (trained on all 420 P2 trajectories).
 
-After sub-04 open-loop evaluation, all four frozen Step-1 arms are also diagnosed in closed
-loop (``beta_max=0``, no L2 memory) on the existing confirmatory NeuroMotion recordings
-(including OOD ``ramp3s`` and ``sinusoid-0.1Hz``) and profiled for CPU head latency.
+Subcommands:
+  - ``fetch-fdsi-train``      : downloads FDSI Zenodo archives to node-local /tmp, verifies
+                                checksums, and extracts ONLY sub-01..03 training data and
+                                calibrations (never sub-05), cleaning /tmp immediately.
+  - ``build-cluster-dataset`` : generates 180 neutral training trajectories on sub-01..03
+                                (Pareto open + L2 seed0 + L2 seed2 no-mem) and 20+20 sub-04
+                                validation trajectories with exact calibration-lag labels.
+  - ``train`` / ``select`` / ``eval-sub04`` / ``eval-ood-diag`` / ``profile-latency``.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
+import shutil
 import time
+import urllib.request
+import zipfile
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -45,7 +55,10 @@ from . import closed_context as cc
 from . import embc_neuromotion as nm
 from .backbone import replay
 from .common import (
+    DATA,
     OUTPUT,
+    ROOT,
+    TRAIN,
     VALIDATION,
     guard,
     now,
@@ -54,9 +67,10 @@ from .common import (
     stub,
     write_new,
 )
-from .context_c4 import BATCH, BUDGET, CHUNK, CONTEXT_EPOCHS, Layout, load_context
+from .context_c4 import BATCH, BUDGET, CHUNK, Layout, load_context
 from .data import load_record
 from .embc_cluster import attach_component_timers, make_nomem_settings
+from .events import label_events
 from .memory_experiment import SEEDS, objective_value, read
 from .memory_loop import MemoryConfig, make_memory_adapter
 from .observer import load_observer
@@ -65,19 +79,25 @@ from .posture_c4 import key as posture_key
 from .train_likelihood import decode_record, labelled, quick_scores
 
 FOLDER = OUTPUT / "EMBC_step1_velocity"
-BUNDLE_DIR = FOLDER / "labels"
-MANIFEST_PATH = FOLDER / "bundle_manifest.json"
+CLUSTER_BUNDLE = FOLDER / "cluster_bundle"
+MANIFEST_PATH = CLUSTER_BUNDLE / "manifest.json"
 P2_FOLDER = OUTPUT / "P2_context_c4"
 
 FS = 2048
 DT_BATCH = BATCH / FS  # ~0.099609375 s
 VEL_SCALE = 0.20  # 8 deg/s (fastest training ramp5s) in normalized [0, 1] units/s
+CLUSTER_EPOCHS = 5  # 180 trajectories x 5 epochs = 900 traj-epochs (~4 min/seed on L40S)
 BOOTSTRAP = 2000
 
 EDGES_1 = (1, 2, 3, 4, 6, 9, 13, 19, 28, 41, 61, 91, 136, 204, 300)
 EDGES_2 = (1, 2, 3, 4, 6, 9, 13, 19, 28, 41, 61, 91, 136, 204, 300, 410, 520)
 
 ARM_SPECS: dict[str, dict] = {
+    "setrec24_ctrl": dict(
+        prev_batches=1,
+        kinematics="legacy2",
+        film_current_kin=False,
+    ),
     "setrec_vel": dict(
         prev_batches=1,
         kinematics="multiscale5",
@@ -114,17 +134,14 @@ def _causal_ols_slope(q: np.ndarray, window: int, dt: float = DT_BATCH) -> np.nd
     out = np.zeros(n, dtype=np.float64)
     if n <= 1:
         return out
-    # Precompute weights for full window
     x_full = np.arange(window, dtype=np.float64) - 0.5 * (window - 1)
     w_full = x_full / (float(np.dot(x_full, x_full)) * dt)
-    # Warm-up prefix (t = 1 .. min(window - 2, n - 1))
     prefix_end = min(window - 1, n)
     for t in range(1, prefix_end):
         seg = q[: t + 1]
         x = np.arange(t + 1, dtype=np.float64) - 0.5 * t
         out[t] = float(np.dot(x, seg) / (float(np.dot(x, x)) * dt))
     if n >= window:
-        # Vectorized sliding dot product using strictly past/current samples
         windows = np.lib.stride_tricks.sliding_window_view(q, window)
         out[window - 1 :] = windows @ w_full
     return out
@@ -196,7 +213,6 @@ class MultiBatchBiasedAttention(nn.Module):
         bucket: torch.Tensor,
         valid: torch.Tensor,
     ) -> torch.Tensor:
-        # x: [S, K, W]; previous: [S, P*K, W]; bucket: [S, K, (P+1)*K]; valid: [S, (P+1)*K]
         s, k, w = x.shape
         h, d = self.heads, w // self.heads
         normed = self.norm(x)
@@ -286,17 +302,11 @@ class VelocityContextLikelihood(nn.Module):
         hidden: torch.Tensor | None = None,
         history: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (logits [M, C, K], updated GRU hidden [1, M, W]).
-
-        Strictly causal: batch c's FiLM uses h_{c-1} (and optionally current EMG-only kin_c),
-        and attention attends only to batches [c - prev_batches .. c].
-        """
         x, valid = chunk["x"], chunk["valid"]
         m, c, k, _ = x.shape
         p = self.prev_batches
         w = self.spec["width"]
         e = self.embed(torch.cat([x.clamp(-6, 6), chunk["offset"][..., None]], dim=-1))
-        # chunk["px"]: [M, C, P*K, F], chunk["poffset"]: [M, C, P*K]
         pe = self.embed(torch.cat([chunk["px"].clamp(-6, 6), chunk["poffset"][..., None]], dim=-1))
 
         if hidden is None:
@@ -305,7 +315,7 @@ class VelocityContextLikelihood(nn.Module):
         count = mask.sum(dim=2)
         mean = (e * mask).sum(dim=2) / count.clamp_min(1.0)
         peak = e.masked_fill(~valid[..., None], -1e4).amax(dim=2) * (count > 0)
-        kin = chunk["kin"]  # [M, C, kin_dim]
+        kin = chunk["kin"]
         summary = torch.cat([mean, peak, torch.log1p(count) / 4.0, kin], dim=-1)
         states, _ = self.gru(summary, hidden)
         context = torch.cat([hidden.transpose(0, 1), states[:, :-1]], dim=1)
@@ -387,7 +397,6 @@ def build_chunk_tensors(
     time_cur = np.rint(offset[safe] * BATCH).astype(np.int32)
 
     px_list, poff_list, pt_list, pvalid_list = [], [], [], []
-    # Order from oldest (t - prev_batches) to most recent (t - 1)
     for lag in range(prev_batches, 0, -1):
         prev_idx = np.full_like(index, -1)
         for col in range(c_len):
@@ -442,11 +451,7 @@ def predict_velocity(
 
 
 class VelocityContextHead:
-    """Streaming online head for VelocityContextLikelihood inside ClosedLoop/MemoryLoop.
-
-    Exact mathematical equivalent of ``predict_velocity()`` executed one 100-ms batch at a
-    time using only current and past C1 posture estimates.
-    """
+    """Streaming online head for VelocityContextLikelihood inside ClosedLoop/MemoryLoop."""
 
     def __init__(self, model: VelocityContextLikelihood, owner, units: int, *, device="cpu"):
         self.model = model.to(device).eval()
@@ -457,7 +462,7 @@ class VelocityContextHead:
         self.kinematics_mode = model.kinematics_mode
         self.kin_dim = kinematics_dim(self.kinematics_mode)
         self.hidden: torch.Tensor | None = None
-        self.history: list[dict] = []  # newest at the end, max length prev_batches
+        self.history: list[dict] = []
         self.q_history: list[float] = []
 
     def is_identity(self) -> bool:
@@ -491,9 +496,8 @@ class VelocityContextHead:
             raise AssertionError("Head features differ from the recorded event")
 
         self.q_history.append(float(trace[-1][0]))
-        # Causal slice of at most last 25 batches is sufficient for window=21 + accel lag 3
         q_win = np.asarray(self.q_history[-25:], dtype=np.float64)
-        kin_t = compute_kinematics(q_win, self.kinematics_mode)[-1]  # (kin_dim,) float32
+        kin_t = compute_kinematics(q_win, self.kinematics_mode)[-1]
         f_dim = 22 + self.kin_dim
 
         n = len(x22)
@@ -521,7 +525,6 @@ class VelocityContextHead:
         t_cur = np.rint(off * BATCH).astype(np.int32)
 
         px_list, poff_list, pt_list, pvalid_list = [], [], [], []
-        # Pad missing oldest batches with zeros/False
         missing = self.prev_batches - len(self.history)
         slots = [None] * missing + list(self.history)
         for slot_i, slot in enumerate(slots):
@@ -599,109 +602,318 @@ def make_velocity_adapter(
 
 
 # --------------------------------------------------------------------------------------
-# 4. Compact Lossless Label+Posture Sidecar (for fast cluster training without raw sub-01..03)
+# 4. Cluster-Side FDSI Selective Zenodo Fetch (sub-01..03 ONLY, never sub-05)
 # --------------------------------------------------------------------------------------
 
 
-def export_labels_bundle() -> dict:
-    """Export compact pre-labelled metadata, targets, and C1 posture for all 460 P2 trajectories.
+def _should_extract_fdsi_member(archive_key: str, member_name: str) -> bool:
+    """Allow-list for selective extraction: strictly sub-01..03 (never sub-05)."""
+    norm = member_name.replace("\\", "/")
+    if norm.endswith("/") or "sub-05" in norm or "sub-04" in norm:
+        return False
+    allowed_subj = any(f"/{s}/" in f"/{norm}" for s in TRAIN)
+    if not allowed_subj:
+        return False
+    if archive_key == "fdsi-data":
+        # Keep noisy EMG + clean ground-truth spikes & angle; skip clean EMG
+        return (
+            norm.endswith("_emg.npz")
+            and "/noisy/" in norm
+            or (norm.endswith("_spikes.npz") and "/clean/" in norm)
+            or (norm.endswith("_angle.npz") and "/clean/" in norm)
+        )
+    if archive_key == "fdsi-outputs":
+        # Keep CBSS calibrations + Pareto config YAMLs only (skip 10 GB of .pkl outputs)
+        return ("/calibration/" in norm and norm.endswith("_cbss.pkl")) or (
+            "/lr_fixed/tpe_pareto/" in norm and norm.endswith("_config.yaml")
+        )
+    return False
 
-    Runs locally on Windows where L1/training_cache and P1_posture_c4 live. Strictly
-    guards subjects (sub-01..04 only; sub-05 is never touched).
-    """
+
+def _download_zenodo_file(record_id: str, tmp_dir: Path, workers: int = 16) -> Path:
+    """Download and MD5-verify a Zenodo archive into node-local tmp_dir."""
+    import hashlib
+    import http.client
+
+    with urllib.request.urlopen(f"https://zenodo.org/api/records/{record_id}", timeout=60) as resp:
+        record = json.load(resp)
+    entry = record["files"][0]
+    filename = Path(entry["key"]).name
+    archive = tmp_dir / filename
+    algorithm, expected = entry["checksum"].split(":", 1)
+    chunk_bytes = 32 * 1024 * 1024
+
+    def _digest(path: Path) -> str:
+        h = hashlib.new(algorithm)
+        with path.open("rb") as fh:
+            for blk in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+                h.update(blk)
+        return h.hexdigest()
+
+    if (
+        archive.exists()
+        and archive.stat().st_size == entry["size"]
+        and _digest(archive) == expected
+    ):
+        print(f"[fetch] {filename} already verified in {tmp_dir}", flush=True)
+        return archive
+
+    parts = tmp_dir / f"{filename}.parts"
+    parts.mkdir(parents=True, exist_ok=True)
+    starts = list(range(0, entry["size"], chunk_bytes))
+
+    def _fetch(start: int) -> Path:
+        end = min(entry["size"], start + chunk_bytes) - 1
+        part = parts / str(start)
+        if part.exists() and part.stat().st_size == end - start + 1:
+            return part
+        for attempt in range(4):
+            try:
+                offset = part.stat().st_size if part.exists() else 0
+                if offset == end - start + 1:
+                    return part
+                req = urllib.request.Request(
+                    entry["links"]["self"], headers={"Range": f"bytes={start + offset}-{end}"}
+                )
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    if r.status != 206:
+                        raise ValueError(f"Expected HTTP 206, got {r.status}")
+                    with part.open("ab") as fh:
+                        for blk in iter(lambda: r.read(1024 * 1024), b""):
+                            fh.write(blk)
+                if part.stat().st_size == end - start + 1:
+                    return part
+            except (OSError, ValueError, http.client.HTTPException):
+                if attempt == 3:
+                    raise
+                time.sleep(2 ** (attempt + 1))
+        return part
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_fetch, s) for s in starts]
+        for done, fut in enumerate(as_completed(futs), 1):
+            fut.result()
+            if done % 50 == 0 or done == len(starts):
+                dt_s = time.perf_counter() - t0
+                print(f"[fetch] {filename}: {done}/{len(starts)} chunks ({dt_s:.0f}s)", flush=True)
+    with archive.open("wb") as out_fh:
+        for s in starts:
+            with (parts / str(s)).open("rb") as part_fh:
+                shutil.copyfileobj(part_fh, out_fh, length=4 * 1024 * 1024)
+    shutil.rmtree(parts, ignore_errors=True)
+    if _digest(archive) != expected:
+        archive.unlink(missing_ok=True)
+        raise ValueError(f"Checksum mismatch for {filename}")
+    print(f"[fetch] {filename} verified ({entry['size'] / 1e9:.2f} GB)", flush=True)
+    return archive
+
+
+def fetch_fdsi_train(*, tmp_dir: Path, workers: int = 16) -> dict:
+    """Ensure sub-01..03 FDSI raw EMG, GT, calibrations, and Pareto YAMLs exist on disk."""
+    expected_emg = len(records(TRAIN))
+    present_emg = sum(
+        (DATA / "data" / s / "noisy" / f"{stub(s, c, n)}_emg.npz").exists()
+        for s, c, n in records(TRAIN)
+    )
+    present_cal = sum(
+        (DATA / "outputs/calibration" / s / f"{stub(s, c, n)}_cbss.pkl").exists()
+        for s, c, n in records(TRAIN)
+    )
+    present_cfg = sum(
+        (
+            DATA
+            / "outputs/adaptation"
+            / s
+            / "lr_fixed/tpe_pareto"
+            / f"{stub(s, c, n)}_adapt_lr_fixed_tpe_pareto_config.yaml"
+        ).exists()
+        for s, c, n in records(TRAIN)
+    )
+    if present_emg == expected_emg and present_cal == expected_emg and present_cfg == expected_emg:
+        print(f"[fetch] All {expected_emg} sub-01..03 records already present.", flush=True)
+        return dict(extracted=0, present=expected_emg)
+
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = ROOT / "data/benchmarks/farina"
+    dest_root.mkdir(parents=True, exist_ok=True)
+    extracted = 0
+    try:
+        for key_name, rec_id in (("fdsi-data", "22882346"), ("fdsi-outputs", "22882323")):
+            if key_name == "fdsi-data" and present_emg == expected_emg:
+                continue
+            if (
+                key_name == "fdsi-outputs"
+                and present_cal == expected_emg
+                and present_cfg == expected_emg
+            ):
+                continue
+            archive = _download_zenodo_file(rec_id, tmp_dir, workers=workers)
+            with zipfile.ZipFile(archive) as zf:
+                members = [
+                    m for m in zf.infolist() if _should_extract_fdsi_member(key_name, m.filename)
+                ]
+                print(
+                    f"[fetch] Extracting {len(members)} sub-01..03 files from {archive.name}...",
+                    flush=True,
+                )
+                for m in members:
+                    norm = m.filename.replace("\\", "/")
+                    rel = norm if norm.startswith("fdsi_benchmark/") else f"fdsi_benchmark/{norm}"
+                    target = (dest_root / rel).resolve()
+                    if not target.is_relative_to(dest_root.resolve()):
+                        raise ValueError(f"Unsafe zip path: {m.filename}")
+                    if target.exists():
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(m) as src, target.open("wb") as dst:
+                        shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
+                    extracted += 1
+            archive.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    print(
+        f"[fetch] Selective extraction complete ({extracted} new files); cleaned {tmp_dir}",
+        flush=True,
+    )
+    return dict(extracted=extracted)
+
+
+# --------------------------------------------------------------------------------------
+# 5. Cluster-Native Neutral Dataset Builder (180 train + 20 val + 20 final_val)
+# --------------------------------------------------------------------------------------
+
+
+def _rollout_bundle_task(arguments) -> dict:
+    split, tag, case, policy_kind, seed_idx, disable_memory, threads = arguments
+    role = "training" if split == "training" else "validation"
+    guard(case[0], role)
+    torch.set_num_threads(threads)
+
+    k = f"{split}__{tag}__{stub(*case)}"
+    ev_path = CLUSTER_BUNDLE / "events" / f"{k}.npz"
+    sc_path = CLUSTER_BUNDLE / "labels" / f"{k}.npz"
+    meta_path = CLUSTER_BUNDLE / "meta" / f"{k}.json"
+    if meta_path.exists():
+        return read(meta_path)
+
+    record = load_record(*case, phase=role)
+    cfg = record["config"]
+    settings = cc.l2_settings()
+    if disable_memory:
+        settings = make_nomem_settings(settings)
+
+    if policy_kind == "pareto_open":
+        adapter = make_memory_adapter(
+            record,
+            None,
+            load_observer(),
+            memory_config=MemoryConfig(**make_nomem_settings(settings)),
+            threshold=0.5,
+            strength=0.0,
+        )
+    elif policy_kind == "l2":
+        head_spec = cc.l2_heads()[seed_idx]
+        adapter = cc.make_l2_adapter(
+            record, OUTPUT / head_spec["checkpoint"], settings=settings, **head_spec["parameters"]
+        )
+    else:
+        raise ValueError(f"Unsupported rollout policy: {policy_kind!r}")
+
+    pred = replay(record["raw"], adapter, collect_sources=False)
+    initial = pred["spikes"][: 5 * cfg.fs].astype(np.uint8)
+    events = adapter.collected(initial)
+    q = np.asarray([row[0] for row in adapter.state_trace], dtype=np.float32)
+
+    ev_path.parent.mkdir(parents=True, exist_ok=True)
+    sc_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+
+    np.savez_compressed(
+        ev_path,
+        features=events["features"],
+        time=events["time"],
+        unit=events["unit"],
+        primary=events["primary"],
+        initial=events["initial"],
+    )
+
+    if split in ("training", "validation"):
+        target, truth_list, _ = label_events(events, record, phase=role)
+        keep = events["time"] >= 5 * cfg.fs
+        counts = np.array([len(ref) for ref in truth_list], dtype=np.int64)
+        truth_times = np.concatenate(truth_list) if len(truth_list) else np.empty(0, dtype=np.int64)
+        truth_edges = np.r_[0, np.cumsum(counts)]
+        np.savez_compressed(
+            sc_path,
+            target=np.asarray(target, dtype=np.uint8),
+            keep=np.asarray(keep, dtype=bool),
+            truth_times=truth_times.astype(np.int64),
+            truth_edges=truth_edges.astype(np.int64),
+            q=q,
+        )
+    else:
+        np.savez_compressed(sc_path, q=q)
+
+    meta = dict(
+        key=k,
+        split=split,
+        policy=tag,
+        case=list(case),
+        events_rel=ev_path.relative_to(CLUSTER_BUNDLE).as_posix(),
+        events_sha256=sha256(ev_path),
+        sidecar_rel=sc_path.relative_to(CLUSTER_BUNDLE).as_posix(),
+        sidecar_sha256=sha256(sc_path),
+        samples=int(len(record["raw"])),
+        units=int(record["calibration"].spikes.shape[1]),
+        fs=int(cfg.fs),
+        batch_size=int(cfg.batch_size),
+        distance=int(cfg.spike_min_dist),
+        gt_indices=np.asarray(record["calibration"].gt_matched_indices).tolist(),
+    )
+    write_new(meta_path, meta)
+    return meta
+
+
+def build_cluster_dataset(*, workers: int = 4, threads: int = 2) -> dict:
+    """Generate 180 neutral train trajectories + 20 val + 20 final_val directly on cluster."""
     if MANIFEST_PATH.exists():
         return read(MANIFEST_PATH)
 
-    from .posture_c4 import FINAL as L2_FINAL
-    from .posture_c4 import FOLDER as P1_FOLDER
-
-    p1_manifest = read(P1_FOLDER / "posture_manifest.json")["sources"]
-    BUNDLE_DIR.mkdir(parents=True, exist_ok=True)
-
-    train_list = [(p, c, "training") for p, c in l2_paths("training")]
-    val_list = [(p, c, "validation") for p, c in l2_paths("validation")[-20:]]
-    final_list = [
-        (L2_FINAL / f"events/{stub(*c)}.npz", c, "final_validation") for c in records(VALIDATION)
-    ]
+    tasks = []
+    # Neutral training pool on sub-01..03 (60 x 3 = 180 trajectories)
+    for case in records(TRAIN):
+        tasks.append(("training", "pareto_open", case, "pareto_open", 0, True, threads))
+        tasks.append(("training", "l2_seed0_mem", case, "l2", 0, False, threads))
+        tasks.append(("training", "l2_seed2_nomem", case, "l2", 2, True, threads))
+    # Validation pool on sub-04 for epoch selection & TPE (20 trajectories)
+    for case in records(VALIDATION):
+        tasks.append(("validation", "l2_seed0_mem", case, "l2", 0, False, threads))
+    # Sealed open-loop test candidates on sub-04 (20 trajectories, L2 seed2 standard)
+    for case in records(VALIDATION):
+        tasks.append(("final_validation", "l2_seed2_mem", case, "l2", 2, False, threads))
 
     entries: dict[str, dict] = {}
-    for split_name, items in [
-        ("training", train_list),
-        ("validation", val_list),
-        ("final_validation", final_list),
-    ]:
-        split_keys = []
-        for idx_i, (ev_path, case, phase_tag) in enumerate(items):
-            role = "training" if phase_tag == "training" else "validation"
-            guard(case[0], role)
-            rel = ev_path.relative_to(OUTPUT).as_posix()
-            k = posture_key(ev_path)
-            q_path = P1_FOLDER / "posture" / f"{k}.npy"
-            if sha256(q_path) != p1_manifest[rel]["q_sha256"]:
-                raise ValueError(f"Posture checksum mismatch for {rel}")
-            q = np.load(q_path).astype(np.float32)
-
-            sidecar_path = BUNDLE_DIR / f"{k}.npz"
-            if phase_tag in ("training", "validation"):
-                ev = labelled(ev_path, case, role)
-                rec = ev["record"]
-                cfg = rec["config"]
-                counts = np.array([len(ref) for ref in ev["truth"]], dtype=np.int64)
-                truth_times = np.concatenate(ev["truth"]) if len(ev["truth"]) else np.empty(0, int)
-                truth_edges = np.r_[0, np.cumsum(counts)]
-                np.savez_compressed(
-                    sidecar_path,
-                    target=np.asarray(ev["target"], dtype=np.uint8),
-                    keep=np.asarray(ev["keep"], dtype=bool),
-                    truth_times=truth_times.astype(np.int64),
-                    truth_edges=truth_edges.astype(np.int64),
-                    q=q,
-                )
-                meta = dict(
-                    key=k,
-                    split=split_name,
-                    case=list(case),
-                    events_rel=rel,
-                    events_sha256=sha256(ev_path),
-                    sidecar_rel=sidecar_path.relative_to(FOLDER).as_posix(),
-                    sidecar_sha256=sha256(sidecar_path),
-                    samples=int(len(rec["raw"])),
-                    units=int(rec["calibration"].spikes.shape[1]),
-                    fs=int(cfg.fs),
-                    batch_size=int(cfg.batch_size),
-                    distance=int(cfg.spike_min_dist),
-                    gt_indices=np.asarray(rec["calibration"].gt_matched_indices).tolist(),
-                )
-            else:
-                # final_validation: no labels exported here; scored via official sub-04 GT
-                rec = load_record(*case, phase="validation")
-                cfg = rec["config"]
-                np.savez_compressed(sidecar_path, q=q)
-                meta = dict(
-                    key=k,
-                    split=split_name,
-                    case=list(case),
-                    events_rel=rel,
-                    events_sha256=sha256(ev_path),
-                    sidecar_rel=sidecar_path.relative_to(FOLDER).as_posix(),
-                    sidecar_sha256=sha256(sidecar_path),
-                    samples=int(len(rec["raw"])),
-                    units=int(rec["calibration"].spikes.shape[1]),
-                    fs=int(cfg.fs),
-                    batch_size=int(cfg.batch_size),
-                    distance=int(cfg.spike_min_dist),
-                    gt_indices=np.asarray(rec["calibration"].gt_matched_indices).tolist(),
-                )
-            entries[k] = meta
-            split_keys.append(k)
-            if (idx_i + 1) % 60 == 0 or idx_i + 1 == len(items):
-                print(f"[export-labels] {split_name}: {idx_i + 1}/{len(items)}", flush=True)
+    t0 = time.perf_counter()
+    done = 0
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_rollout_bundle_task, t) for t in tasks]
+        for fut in as_completed(futs):
+            meta = fut.result()
+            entries[meta["key"]] = meta
+            done += 1
+            if done % 20 == 0 or done == len(tasks):
+                dt_s = time.perf_counter() - t0
+                print(f"[build-dataset] {done}/{len(tasks)} ({dt_s:.0f}s)", flush=True)
 
     manifest = dict(
-        exported_at_utc=now(),
-        scope="Lossless pre-labelled P2 train/val + posture bundle (sub-01..04 only)",
+        built_at_utc=now(),
+        scope=(
+            "Cluster-native neutral trajectory bundle (180 sub-01..03 train: Pareto + "
+            "L2-seed0 + L2-seed2-nomem; 20 sub-04 val; 20 sub-04 final_val)"
+        ),
         splits={
-            s: [k for k, v in entries.items() if v["split"] == s]
+            s: sorted(k for k, v in entries.items() if v["split"] == s)
             for s in ("training", "validation", "final_validation")
         },
         entries=entries,
@@ -711,9 +923,8 @@ def export_labels_bundle() -> dict:
 
 
 def load_bundle_trajectory(entry: dict, *, verify: bool = False) -> tuple[dict, np.ndarray]:
-    """Load one trajectory (events dict + posture q) from events .npz + compact sidecar."""
-    ev_path = OUTPUT / entry["events_rel"]
-    sc_path = FOLDER / entry["sidecar_rel"]
+    ev_path = CLUSTER_BUNDLE / entry["events_rel"]
+    sc_path = CLUSTER_BUNDLE / entry["sidecar_rel"]
     if verify:
         if sha256(ev_path) != entry["events_sha256"]:
             raise ValueError(f"Event archive checksum mismatch: {ev_path}")
@@ -761,7 +972,7 @@ def _preload_split(
 
 
 # --------------------------------------------------------------------------------------
-# 5. Step 1 Training & Sub-04 TPE Selection (exact P2 recipe)
+# 6. Step 1 Training & Sub-04 TPE Selection
 # --------------------------------------------------------------------------------------
 
 
@@ -827,13 +1038,12 @@ def train_arms(
     arms: list[str],
     seeds: list[int],
     *,
-    epochs: int = CONTEXT_EPOCHS,
+    epochs: int = CLUSTER_EPOCHS,
     verify: bool = True,
 ) -> None:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required for Step 1 training")
     manifest = read(MANIFEST_PATH)
-    # Check if any work remains before preloading 420 trajectories into RAM
     pending = [
         (arm, seed)
         for arm in arms
@@ -904,7 +1114,7 @@ def train_arms(
 
 
 def select_arms(arms: list[str]) -> dict:
-    """TPE (threshold, strength) selection strictly on sub-04 L2 round-3 validation."""
+    """TPE (threshold, strength) selection strictly on sub-04 validation."""
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -968,7 +1178,7 @@ def select_arms(arms: list[str]) -> dict:
             arm=arm,
             repeats=repeats,
             selection=winner,
-            scope="sub-04 L2 round-3 validation only (identical to P2)",
+            scope="sub-04 validation only (40 TPE trials + top-3 three-seed repeats)",
         )
         write_new(sel_path, out)
         results[arm] = out
@@ -980,12 +1190,11 @@ def select_arms(arms: list[str]) -> dict:
 
 
 # --------------------------------------------------------------------------------------
-# 6. Open-Loop Evaluation on sub-04 final_validation (exact P2 benchmark)
+# 7. Open-Loop Evaluation on sub-04 final_validation
 # --------------------------------------------------------------------------------------
 
 
 def _predict_ref_p2(model, events: dict, q: np.ndarray, device: str) -> np.ndarray:
-    """Run frozen P2 ContextLikelihood('setrec') using bundle events + posture q."""
     from .context_c4 import chunk_tensors, chunks
 
     kin = compute_kinematics(q, "legacy2")
@@ -1010,7 +1219,7 @@ def _predict_ref_p2(model, events: dict, q: np.ndarray, device: str) -> np.ndarr
 
 
 def evaluate_sub04_open_loop(arms: list[str] | None = None) -> dict:
-    """Seal open-loop decisions on L2 final_validation (20 sub-04 records) and score."""
+    """Seal open-loop decisions on sub-04 final_validation (20 records) and score."""
     from .evaluate import score_record
     from .posture_c4 import posture_strata
 
@@ -1018,7 +1227,9 @@ def evaluate_sub04_open_loop(arms: list[str] | None = None) -> dict:
     if analysis_path.exists():
         return read(analysis_path)
 
-    arms_to_run = list(arms or ALL_ARMS)
+    arms_to_run = [
+        a for a in (arms or ALL_ARMS) if a != "setrec24_ref" or (P2_FOLDER / "setrec24").exists()
+    ]
     manifest = read(MANIFEST_PATH)
     final_data = _preload_split(manifest, "final_validation", verify=False)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -1085,7 +1296,12 @@ def evaluate_sub04_open_loop(arms: list[str] | None = None) -> dict:
 
     table = {}
     for arm in arms_to_run:
-        if arm != "setrec24_ref":
+        if arm != "setrec24_ctrl" and "setrec24_ctrl" in arms_to_run:
+            table[f"{arm}_vs_setrec24_ctrl"] = {
+                **cc.mean_of(arm, 1),
+                **cc.mean_of("setrec24_ctrl", -1),
+            }
+        if arm != "setrec24_ref" and "setrec24_ref" in arms_to_run:
             table[f"{arm}_vs_setrec24_ref"] = {
                 **cc.mean_of(arm, 1),
                 **cc.mean_of("setrec24_ref", -1),
@@ -1117,8 +1333,8 @@ def evaluate_sub04_open_loop(arms: list[str] | None = None) -> dict:
     out = dict(
         analysed_at_utc=now(),
         scope=(
-            "Step 1 open-loop evaluation on sealed L2 final_validation "
-            "(sub-04, 20 records, 124 instances)"
+            "Step 1 2x2 open-loop screening on sub-04 final_validation "
+            "(20 records, 124 instances, paired cluster bootstrap)"
         ),
         arms=arms_to_run,
         validation_bce=bce,
@@ -1130,7 +1346,7 @@ def evaluate_sub04_open_loop(arms: list[str] | None = None) -> dict:
 
 
 # --------------------------------------------------------------------------------------
-# 7. Closed-Loop OOD Diagnostic (beta_max=0) on Confirmatory NeuroMotion Suite + Latency
+# 8. Closed-Loop OOD Diagnostic (beta_max=0) on Confirmatory NeuroMotion Suite + Latency
 # --------------------------------------------------------------------------------------
 
 
@@ -1184,7 +1400,7 @@ def evaluate_ood_diagnostic(
     if analysis_path.exists():
         return read(analysis_path)
 
-    arms_to_run = list(arms or ALL_ARMS)
+    arms_to_run = list(arms or TRAINABLE_ARMS)
     cases = [
         (subj, cond, snr)
         for subj, _ in nm.CONFIRMATORY_SUBJECTS
@@ -1212,7 +1428,6 @@ def evaluate_ood_diagnostic(
                 for fut in as_completed([pool.submit(_ood_diag_task, t) for t in tasks]):
                     print(f"[OOD {label}] {fut.result()}", flush=True)
 
-    # Seal predictions before scoring
     for label, arm_dir in arm_dirs.items():
         seal_path = arm_dir / "sealed.json"
         if not seal_path.exists():
@@ -1225,7 +1440,6 @@ def evaluate_ood_diagnostic(
     rows_by_arm: dict[str, dict] = {}
     clusters: dict[tuple[str, str, int], list] = defaultdict(list)
 
-    # Include existing sealed Phase-2 Pareto, L2, and P3-nomem scores for direct comparison
     ref_dirs: dict[str, Path] = {"pareto": nm.FOLDER / "arms/pareto"}
     for seed in SEEDS:
         ref_dirs[f"l2_seed{seed}"] = nm.FOLDER / f"arms/l2_seed{seed}"
@@ -1256,11 +1470,8 @@ def evaluate_ood_diagnostic(
             for row in scored["rows"]:
                 k = (row["subject"], row["condition"], row["snr_db"], row["unit"])
                 arm_rows[k] = row
-                if not clusters:
-                    clusters[(row["subject"], row["condition"], row["gt_unit"])].append(k)
         rows_by_arm[label] = arm_rows
 
-    # Rebuild clusters cleanly if pareto wasn't present
     if not clusters:
         first_arm = next(iter(rows_by_arm.values()))
         for k, row in first_arm.items():
@@ -1276,10 +1487,10 @@ def evaluate_ood_diagnostic(
 
         table = {}
         for arm in arms_to_run:
-            if arm != "setrec24_ref" and "setrec24_ref_seed0" in rows_by_arm:
-                table[f"{arm}_vs_setrec24_ref"] = {
+            if arm != "setrec24_ctrl" and "setrec24_ctrl_seed0" in rows_by_arm:
+                table[f"{arm}_vs_setrec24_ctrl"] = {
                     **cc.mean_of(arm, 1),
-                    **cc.mean_of("setrec24_ref", -1),
+                    **cc.mean_of("setrec24_ctrl", -1),
                 }
             if "pareto" in rows_by_arm:
                 table[f"{arm}_vs_pareto"] = {**cc.mean_of(arm, 1), "pareto": -1.0}
@@ -1291,6 +1502,11 @@ def evaluate_ood_diagnostic(
             table["setrec_vel_vs_setrec_attn3"] = {
                 **cc.mean_of("setrec_vel", 1),
                 **cc.mean_of("setrec_attn3", -1),
+            }
+        if "setrec_vel_attn3" in arms_to_run and "setrec_vel" in arms_to_run:
+            table["setrec_vel_attn3_vs_setrec_vel"] = {
+                **cc.mean_of("setrec_vel_attn3", 1),
+                **cc.mean_of("setrec_vel", -1),
             }
         sub_rows = {a: {k: rows_by_arm[a][k] for k in subset_keys} for a in rows_by_arm}
         point, effects = cc.bootstrap(sub_rows, subset_clusters, table)
@@ -1305,7 +1521,7 @@ def evaluate_ood_diagnostic(
     result = dict(
         analysed_at_utc=now(),
         scope=(
-            "Step 1 closed-loop (beta_max=0) OOD diagnostic of open-loop heads on "
+            "Step 1 closed-loop (beta_max=0) OOD diagnostic of 2x2 open-loop heads on "
             "conf-01..03 NeuroMotion (matched + OOD ramp3s + OOD sinusoid-0.1Hz)"
         ),
         arms=arms_to_run,
@@ -1329,21 +1545,11 @@ def profile_step1_latency(*, threads: int = 4) -> dict:
     rec = load_record("sub-04", "triangular-ramp5s", 20, phase="validation")
     settings = make_nomem_settings(cc.l2_settings())
     summary = {}
-    for arm in ALL_ARMS:
-        if arm == "setrec24_ref":
-            params = read(P2_FOLDER / "setrec24/selected.json")["selection"]["parameters"]
-            adapter = cc.make_context_adapter(
-                rec,
-                load_context(P2_FOLDER / "setrec24/seed0/model.pt"),
-                settings=settings,
-                **params,
-            )
-            n_params = sum(p.numel() for p in adapter.head.model.parameters())
-        else:
-            params = read(FOLDER / "models" / arm / "selected.json")["selection"]["parameters"]
-            model = load_velocity_model(FOLDER / "models" / arm / "seed0/model.pt")
-            n_params = sum(p.numel() for p in model.parameters())
-            adapter = make_velocity_adapter(rec, model, settings=settings, **params)
+    for arm in TRAINABLE_ARMS:
+        params = read(FOLDER / "models" / arm / "selected.json")["selection"]["parameters"]
+        model = load_velocity_model(FOLDER / "models" / arm / "seed0/model.pt")
+        n_params = sum(p.numel() for p in model.parameters())
+        adapter = make_velocity_adapter(rec, model, settings=settings, **params)
         stages = attach_component_timers(adapter, sync_cuda=False)
         out = replay(rec["raw"], adapter, collect_sources=False)
         bm = np.asarray(out["batch_ms"])
@@ -1365,6 +1571,85 @@ def profile_step1_latency(*, threads: int = 4) -> dict:
     return result
 
 
+# Keep optional local export helper for reproducibility if running offline on Windows
+def export_labels_bundle() -> dict:
+    """Export pre-labelled P2 sidecars locally (unused when running cluster-native pipeline)."""
+    from .posture_c4 import FINAL as L2_FINAL
+    from .posture_c4 import FOLDER as P1_FOLDER
+
+    out_manifest = FOLDER / "bundle_manifest.json"
+    if out_manifest.exists():
+        return read(out_manifest)
+    p1_manifest = read(P1_FOLDER / "posture_manifest.json")["sources"]
+    labels_dir = FOLDER / "labels"
+    labels_dir.mkdir(parents=True, exist_ok=True)
+    entries: dict[str, dict] = {}
+    for split_name, items in [
+        ("training", [(p, c, "training") for p, c in l2_paths("training")]),
+        ("validation", [(p, c, "validation") for p, c in l2_paths("validation")[-20:]]),
+        (
+            "final_validation",
+            [
+                (L2_FINAL / f"events/{stub(*c)}.npz", c, "final_validation")
+                for c in records(VALIDATION)
+            ],
+        ),
+    ]:
+        for ev_path, case, phase_tag in items:
+            role = "training" if phase_tag == "training" else "validation"
+            guard(case[0], role)
+            rel = ev_path.relative_to(OUTPUT).as_posix()
+            k = posture_key(ev_path)
+            q_path = P1_FOLDER / "posture" / f"{k}.npy"
+            if sha256(q_path) != p1_manifest[rel]["q_sha256"]:
+                raise ValueError(f"Posture checksum mismatch for {rel}")
+            q = np.load(q_path).astype(np.float32)
+            sc_path = labels_dir / f"{k}.npz"
+            if phase_tag in ("training", "validation"):
+                ev = labelled(ev_path, case, role)
+                rec = ev["record"]
+                cfg = rec["config"]
+                counts = np.array([len(ref) for ref in ev["truth"]], dtype=np.int64)
+                truth_times = np.concatenate(ev["truth"]) if len(ev["truth"]) else np.empty(0, int)
+                np.savez_compressed(
+                    sc_path,
+                    target=np.asarray(ev["target"], dtype=np.uint8),
+                    keep=np.asarray(ev["keep"], dtype=bool),
+                    truth_times=truth_times.astype(np.int64),
+                    truth_edges=np.r_[0, np.cumsum(counts)].astype(np.int64),
+                    q=q,
+                )
+            else:
+                rec = load_record(*case, phase="validation")
+                cfg = rec["config"]
+                np.savez_compressed(sc_path, q=q)
+            entries[k] = dict(
+                key=k,
+                split=split_name,
+                case=list(case),
+                events_rel=rel,
+                events_sha256=sha256(ev_path),
+                sidecar_rel=sc_path.relative_to(FOLDER).as_posix(),
+                sidecar_sha256=sha256(sc_path),
+                samples=int(len(rec["raw"])),
+                units=int(rec["calibration"].spikes.shape[1]),
+                fs=int(cfg.fs),
+                batch_size=int(cfg.batch_size),
+                distance=int(cfg.spike_min_dist),
+                gt_indices=np.asarray(rec["calibration"].gt_matched_indices).tolist(),
+            )
+    manifest = dict(
+        exported_at_utc=now(),
+        splits={
+            s: [k for k, v in entries.items() if v["split"] == s]
+            for s in ("training", "validation", "final_validation")
+        },
+        entries=entries,
+    )
+    write_new(out_manifest, manifest)
+    return manifest
+
+
 # --------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------
@@ -1374,12 +1659,22 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("export-labels", help="Export compact pre-labelled P2 sidecar (run locally)")
+    fe = sub.add_parser("fetch-fdsi-train", help="Fetch sub-01..03 from Zenodo via /tmp on cluster")
+    fe.add_argument("--tmp-dir", type=Path, default=Path("/tmp/ensta_santiago_fdsi"))
+    fe.add_argument("--workers", type=int, default=16)
 
-    tr = sub.add_parser("train", help="Train Step 1 open-loop arms on CUDA GPU")
+    bd = sub.add_parser(
+        "build-cluster-dataset", help="Generate neutral 180+20+20 bundle on cluster"
+    )
+    bd.add_argument("--workers", type=int, default=4)
+    bd.add_argument("--threads", type=int, default=2)
+
+    sub.add_parser("export-labels", help="Export compact pre-labelled P2 sidecar locally")
+
+    tr = sub.add_parser("train", help="Train Step 1 open-loop 2x2 arms on CUDA GPU")
     tr.add_argument("--arms", nargs="+", choices=TRAINABLE_ARMS, default=list(TRAINABLE_ARMS))
     tr.add_argument("--seeds", nargs="+", type=int, default=list(SEEDS))
-    tr.add_argument("--epochs", type=int, default=CONTEXT_EPOCHS)
+    tr.add_argument("--epochs", type=int, default=CLUSTER_EPOCHS)
     tr.add_argument("--no-verify", action="store_true")
 
     se = sub.add_parser("select", help="Run sub-04 TPE selection for Step 1 arms")
@@ -1389,24 +1684,32 @@ def main(argv=None):
     ev.add_argument("--arms", nargs="+", choices=ALL_ARMS, default=list(ALL_ARMS))
 
     od = sub.add_parser("eval-ood-diag", help="Closed-loop (beta_max=0) diagnostic on NeuroMotion")
-    od.add_argument("--arms", nargs="+", choices=ALL_ARMS, default=list(ALL_ARMS))
+    od.add_argument("--arms", nargs="+", choices=ALL_ARMS, default=list(TRAINABLE_ARMS))
     od.add_argument("--workers", type=int, default=4)
     od.add_argument("--threads", type=int, default=2)
 
-    la = sub.add_parser("profile-latency", help="Measure 4-thread CPU latency for all Step 1 arms")
+    la = sub.add_parser("profile-latency", help="Measure 4-thread CPU latency for Step 1 arms")
     la.add_argument("--threads", type=int, default=4)
 
-    ra = sub.add_parser(
-        "run-all", help="Run train -> select -> eval-sub04 -> eval-ood-diag -> latency"
-    )
+    ra = sub.add_parser("run-all", help="Run full cluster-native Step 1 pipeline end to end")
+    ra.add_argument("--tmp-dir", type=Path, default=Path("/tmp/ensta_santiago_fdsi"))
+    ra.add_argument("--dl-workers", type=int, default=16)
     ra.add_argument("--workers", type=int, default=4)
     ra.add_argument("--threads", type=int, default=2)
+    ra.add_argument("--epochs", type=int, default=CLUSTER_EPOCHS)
     ra.add_argument("--no-verify", action="store_true")
 
     args = parser.parse_args(argv)
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
-    if args.command == "export-labels":
+    if args.command == "fetch-fdsi-train":
+        fetch_fdsi_train(
+            tmp_dir=args.tmp_dir,
+            workers=args.dl_workers if hasattr(args, "dl_workers") else args.workers,
+        )
+    elif args.command == "build-cluster-dataset":
+        build_cluster_dataset(workers=args.workers, threads=args.threads)
+    elif args.command == "export-labels":
         m = export_labels_bundle()
         print("Exported bundle entries:", len(m["entries"]))
     elif args.command == "train":
@@ -1419,33 +1722,35 @@ def main(argv=None):
             print(f"sub-04 {k}: global={v['global_roa_pct']}, ramp5s={v['ramp5s_roa_pct']}")
     elif args.command == "eval-ood-diag":
         res = evaluate_ood_diagnostic(args.arms, workers=args.workers, threads=args.threads)
-        for cond in ("triangular-ramp5s", "triangular-ramp3s", "sinusoid-0.1Hz"):
-            print(
-                f"OOD {cond}:",
-                res["by_condition"][cond]["effects"]
-                .get("setrec_vel_vs_setrec24_ref", {})
-                .get("global_roa_pct"),
-            )
+        for cond in nm.CONDITIONS:
+            eff = res["by_condition"][cond]["effects"]
+            val = eff.get("setrec_vel_vs_setrec24_ctrl", {}).get("global_roa_pct")
+            print(f"OOD {cond}: vel_vs_ctrl={val}")
     elif args.command == "profile-latency":
         profile_step1_latency(threads=args.threads)
     elif args.command == "run-all":
-        train_arms(list(TRAINABLE_ARMS), list(SEEDS), verify=not args.no_verify)
+        fetch_fdsi_train(tmp_dir=args.tmp_dir, workers=args.dl_workers)
+        build_cluster_dataset(workers=args.workers, threads=args.threads)
+        train_arms(list(TRAINABLE_ARMS), list(SEEDS), epochs=args.epochs, verify=not args.no_verify)
         select_arms(list(TRAINABLE_ARMS))
         sub04 = evaluate_sub04_open_loop(list(ALL_ARMS))
         print("=== SUB-04 OPEN-LOOP EFFECTS ===", flush=True)
         for k, v in sub04["effects"].items():
             print(f"  {k}: global={v['global_roa_pct']} | ramp5s={v['ramp5s_roa_pct']}", flush=True)
-        ood = evaluate_ood_diagnostic(list(ALL_ARMS), workers=args.workers, threads=args.threads)
+        ood = evaluate_ood_diagnostic(
+            list(TRAINABLE_ARMS), workers=args.workers, threads=args.threads
+        )
         print("=== NEUROMOTION CLOSED-LOOP (beta_max=0) EFFECTS ===", flush=True)
         for cond in nm.CONDITIONS:
             eff = ood["by_condition"][cond]["effects"]
             for k in (
-                "setrec_vel_vs_setrec24_ref",
-                "setrec_attn3_vs_setrec24_ref",
-                "setrec_vel_attn3_vs_setrec24_ref",
+                "setrec_vel_vs_setrec24_ctrl",
+                "setrec_attn3_vs_setrec24_ctrl",
+                "setrec_vel_attn3_vs_setrec24_ctrl",
+                "setrec_vel_vs_setrec_attn3",
             ):
                 if k in eff:
-                    print(f"  {cond:20s} {k:32s}: {eff[k]['global_roa_pct']}", flush=True)
+                    print(f"  {cond:20s} {k:34s}: {eff[k]['global_roa_pct']}", flush=True)
         profile_step1_latency(threads=4)
 
 
