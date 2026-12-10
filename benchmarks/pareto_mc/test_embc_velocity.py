@@ -14,6 +14,7 @@ from benchmarks.pareto_mc.embc_velocity import (
     DT_BATCH,
     VelocityContextHead,
     VelocityContextLikelihood,
+    _fdsi_member_relpath,
     _should_extract_fdsi_member,
     compute_kinematics,
     predict_velocity,
@@ -178,3 +179,8 @@ def test_selective_zenodo_extractor_forbids_sub05_and_bulk_outputs():
         "fdsi_benchmark/outputs/adaptation/sub-01/lr_fixed/tpe_pareto/"
         "sub-01_FDSI_ramp5s_snr20dB_adapt_lr_fixed_tpe_pareto.pkl",
     )
+    assert (
+        _fdsi_member_relpath("fdsi_benchmark/data/sub-01/noisy/x_emg.npz")
+        == "data/sub-01/noisy/x_emg.npz"
+    )
+    assert _fdsi_member_relpath("data/sub-01/noisy/x_emg.npz") == "data/sub-01/noisy/x_emg.npz"

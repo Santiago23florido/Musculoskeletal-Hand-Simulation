@@ -29,23 +29,32 @@ mkdir -p logs
 
 REPO_ROOT="${SLURM_SUBMIT_DIR:-$PWD}"
 VENV_DIR="${MESOGIP_VENV:-$HOME/venvs/pareto-mc}"
-TMP_FDSI="/tmp/ensta_santiago_fdsi_${SLURM_JOB_ID:-local}"
+STEP1_TMP="/tmp/ensta_santiago_step1_${SLURM_JOB_ID:-local}"
+TMP_FDSI="$STEP1_TMP/zenodo_dl"
 
 echo "=== Job $SLURM_JOB_ID on $(hostname) at $(date -u) ==="
 nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv
+df -h /tmp "$HOME"
+
+mkdir -p "$STEP1_TMP"
+cleanup() {
+    rm -rf "$STEP1_TMP"
+}
+trap cleanup EXIT
+trap 'echo "[WARN] Approaching 4h walltime limit (SIGUSR1) at $(date -u). All trained seeds, TPE studies, and sealed outputs are resumable."; cleanup' USR1
 
 source "$VENV_DIR/bin/activate"
 cd "$REPO_ROOT"
 
 export PYTHONPATH="$REPO_ROOT"
 export PARETO_MC_OUTPUT="${PARETO_MC_OUTPUT:-outputs/pareto_mc/development_v2}"
+export EMBC_STEP1_FDSI_DIR="$STEP1_TMP/fdsi_train"
+export EMBC_STEP1_BUNDLE_DIR="$STEP1_TMP/cluster_bundle"
 export OPENBLAS_NUM_THREADS=1
 export OMP_WAIT_POLICY=PASSIVE
 export KMP_BLOCKTIME=0
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 export PYTHONUNBUFFERED=1
-
-trap 'echo "[WARN] Approaching 4h walltime limit (SIGUSR1) at $(date -u). All rollouts, seeds, TPE studies, and sealed outputs are resumable."; rm -rf "$TMP_FDSI"' USR1
 
 python -m benchmarks.pareto_mc.embc_velocity run-all \
     --tmp-dir "$TMP_FDSI" \
@@ -54,5 +63,4 @@ python -m benchmarks.pareto_mc.embc_velocity run-all \
     --threads 2 \
     --epochs 5
 
-rm -rf "$TMP_FDSI"
 echo "=== Phase 3 Step 1 finished at $(date -u) ==="

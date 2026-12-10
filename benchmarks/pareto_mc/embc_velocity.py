@@ -57,12 +57,12 @@ from .backbone import replay
 from .common import (
     DATA,
     OUTPUT,
-    ROOT,
     TRAIN,
     VALIDATION,
     guard,
     now,
     records,
+    reference,
     sha256,
     stub,
     write_new,
@@ -79,8 +79,9 @@ from .posture_c4 import key as posture_key
 from .train_likelihood import decode_record, labelled, quick_scores
 
 FOLDER = OUTPUT / "EMBC_step1_velocity"
-CLUSTER_BUNDLE = FOLDER / "cluster_bundle"
+CLUSTER_BUNDLE = Path(os.environ.get("EMBC_STEP1_BUNDLE_DIR", FOLDER / "cluster_bundle")).resolve()
 MANIFEST_PATH = CLUSTER_BUNDLE / "manifest.json"
+FDSI_TRAIN_DATA = Path(os.environ.get("EMBC_STEP1_FDSI_DIR", DATA)).resolve()
 P2_FOLDER = OUTPUT / "P2_context_c4"
 
 FS = 2048
@@ -709,20 +710,102 @@ def _download_zenodo_file(record_id: str, tmp_dir: Path, workers: int = 16) -> P
     return archive
 
 
+def _load_step1_record(subject: str, condition: str, snr: int, *, phase: str) -> dict:
+    """Load an FDSI record, routing sub-01..03 to FDSI_TRAIN_DATA when overridden to /tmp."""
+    guard(subject, phase)
+    if subject not in TRAIN or FDSI_TRAIN_DATA == DATA:
+        return load_record(subject, condition, snr, phase=phase)
+    reference()
+    from adapt_decomp import CBSSResult
+    from adapt_decomp.adaptation import AdaptConfig
+
+    name = stub(subject, condition, snr)
+    cal_path = FDSI_TRAIN_DATA / "outputs/calibration" / subject / f"{name}_cbss.pkl"
+    cfg_path = (
+        FDSI_TRAIN_DATA
+        / "outputs/adaptation"
+        / subject
+        / "lr_fixed/tpe_pareto"
+        / f"{name}_adapt_lr_fixed_tpe_pareto_config.yaml"
+    )
+    emg_path = FDSI_TRAIN_DATA / "data" / subject / "noisy" / f"{name}_emg.npz"
+    calibration = CBSSResult.load(cal_path)
+    config = AdaptConfig.from_yaml(cfg_path)
+    config.device, config.compute_loss, config.debug = "cpu", False, False
+    with np.load(emg_path, allow_pickle=False) as archive:
+        raw = torch.from_numpy(np.asarray(archive["emg"], dtype=np.float32))
+    return dict(
+        raw=raw,
+        calibration=calibration,
+        config=config,
+        subject=subject,
+        condition=condition,
+        snr_db=snr,
+        raw_sha256=sha256(emg_path),
+        calibration_sha256=sha256(cal_path),
+    )
+
+
+def _label_step1_events(events: dict, record: dict, *, phase: str):
+    """Label candidate events using FDSI_TRAIN_DATA for sub-01..03 when overridden to /tmp."""
+    subject = record["subject"]
+    guard(subject, phase)
+    if subject not in TRAIN or FDSI_TRAIN_DATA == DATA:
+        return label_events(events, record, phase=phase)
+    reference()
+    from adapt_decomp.spikes import rate_of_agreement_paired
+    from adapt_decomp.utils import load_gt
+
+    condition = record["condition"]
+    gt_path = (
+        FDSI_TRAIN_DATA / "data" / subject / "clean" / f"{subject}_FDSI_{condition}_spikes.npz"
+    )
+    truth = load_gt(gt_path, n_samples=len(record["raw"]))[
+        :, record["calibration"].gt_matched_indices
+    ]
+    n_cal = 5 * record["config"].fs
+    _, _, lags = rate_of_agreement_paired(
+        truth[:n_cal], events["initial"], fs=record["config"].fs, tol_spike_ms=2
+    )
+    labels = np.zeros(len(events["time"]), dtype=np.float32)
+    refs = []
+    for j in range(truth.shape[1]):
+        ref = np.flatnonzero(truth[:, j]) - int(lags[j])
+        ref = ref[(ref >= n_cal) & (ref < len(truth))]
+        refs.append(ref)
+        select = events["unit"] == j
+        positions = events["time"][select]
+        if len(ref):
+            idx = np.searchsorted(ref, positions)
+            left = ref[(idx - 1).clip(0, len(ref) - 1)]
+            right = ref[idx.clip(0, len(ref) - 1)]
+            labels[select] = np.minimum(np.abs(positions - left), np.abs(positions - right)) <= 4
+    return labels, refs, lags
+
+
+def _fdsi_member_relpath(member_name: str) -> str:
+    """Strip any leading fdsi_benchmark/ prefix so targets map cleanly under FDSI_TRAIN_DATA."""
+    norm = member_name.replace("\\", "/").lstrip("/")
+    if norm.startswith("fdsi_benchmark/"):
+        return norm[len("fdsi_benchmark/") :]
+    return norm
+
+
 def fetch_fdsi_train(*, tmp_dir: Path, workers: int = 16) -> dict:
     """Ensure sub-01..03 FDSI raw EMG, GT, calibrations, and Pareto YAMLs exist on disk."""
+    dest_root = FDSI_TRAIN_DATA
     expected_emg = len(records(TRAIN))
     present_emg = sum(
-        (DATA / "data" / s / "noisy" / f"{stub(s, c, n)}_emg.npz").exists()
+        (dest_root / "data" / s / "noisy" / f"{stub(s, c, n)}_emg.npz").exists()
         for s, c, n in records(TRAIN)
     )
     present_cal = sum(
-        (DATA / "outputs/calibration" / s / f"{stub(s, c, n)}_cbss.pkl").exists()
+        (dest_root / "outputs/calibration" / s / f"{stub(s, c, n)}_cbss.pkl").exists()
         for s, c, n in records(TRAIN)
     )
     present_cfg = sum(
         (
-            DATA
+            dest_root
             / "outputs/adaptation"
             / s
             / "lr_fixed/tpe_pareto"
@@ -731,11 +814,13 @@ def fetch_fdsi_train(*, tmp_dir: Path, workers: int = 16) -> dict:
         for s, c, n in records(TRAIN)
     )
     if present_emg == expected_emg and present_cal == expected_emg and present_cfg == expected_emg:
-        print(f"[fetch] All {expected_emg} sub-01..03 records already present.", flush=True)
+        print(
+            f"[fetch] All {expected_emg} sub-01..03 records already present in {dest_root}.",
+            flush=True,
+        )
         return dict(extracted=0, present=expected_emg)
 
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    dest_root = ROOT / "data/benchmarks/farina"
     dest_root.mkdir(parents=True, exist_ok=True)
     extracted = 0
     try:
@@ -754,12 +839,12 @@ def fetch_fdsi_train(*, tmp_dir: Path, workers: int = 16) -> dict:
                     m for m in zf.infolist() if _should_extract_fdsi_member(key_name, m.filename)
                 ]
                 print(
-                    f"[fetch] Extracting {len(members)} sub-01..03 files from {archive.name}...",
+                    f"[fetch] Extracting {len(members)} sub-01..03 files from {archive.name} "
+                    f"into {dest_root}...",
                     flush=True,
                 )
                 for m in members:
-                    norm = m.filename.replace("\\", "/")
-                    rel = norm if norm.startswith("fdsi_benchmark/") else f"fdsi_benchmark/{norm}"
+                    rel = _fdsi_member_relpath(m.filename)
                     target = (dest_root / rel).resolve()
                     if not target.is_relative_to(dest_root.resolve()):
                         raise ValueError(f"Unsafe zip path: {m.filename}")
@@ -773,7 +858,8 @@ def fetch_fdsi_train(*, tmp_dir: Path, workers: int = 16) -> dict:
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     print(
-        f"[fetch] Selective extraction complete ({extracted} new files); cleaned {tmp_dir}",
+        f"[fetch] Selective extraction complete ({extracted} new files -> {dest_root}); "
+        f"cleaned {tmp_dir}",
         flush=True,
     )
     return dict(extracted=extracted)
@@ -797,7 +883,7 @@ def _rollout_bundle_task(arguments) -> dict:
     if meta_path.exists():
         return read(meta_path)
 
-    record = load_record(*case, phase=role)
+    record = _load_step1_record(*case, phase=role)
     cfg = record["config"]
     settings = cc.l2_settings()
     if disable_memory:
@@ -839,7 +925,7 @@ def _rollout_bundle_task(arguments) -> dict:
     )
 
     if split in ("training", "validation"):
-        target, truth_list, _ = label_events(events, record, phase=role)
+        target, truth_list, _ = _label_step1_events(events, record, phase=role)
         keep = events["time"] >= 5 * cfg.fs
         counts = np.array([len(ref) for ref in truth_list], dtype=np.int64)
         truth_times = np.concatenate(truth_list) if len(truth_list) else np.empty(0, dtype=np.int64)
@@ -1729,8 +1815,25 @@ def main(argv=None):
     elif args.command == "profile-latency":
         profile_step1_latency(threads=args.threads)
     elif args.command == "run-all":
-        fetch_fdsi_train(tmp_dir=args.tmp_dir, workers=args.dl_workers)
-        build_cluster_dataset(workers=args.workers, threads=args.threads)
+        needs_bundle = (
+            any(
+                not (FOLDER / "models" / arm / f"seed{s}/complete.json").exists()
+                for arm in TRAINABLE_ARMS
+                for s in SEEDS
+            )
+            or any(
+                not (FOLDER / "models" / arm / "selected.json").exists() for arm in TRAINABLE_ARMS
+            )
+            or not (FOLDER / "sub04_open_loop_analysis.json").exists()
+        )
+        if needs_bundle:
+            fetch_fdsi_train(tmp_dir=args.tmp_dir, workers=args.dl_workers)
+            build_cluster_dataset(workers=args.workers, threads=args.threads)
+            if FDSI_TRAIN_DATA != DATA and FDSI_TRAIN_DATA.exists():
+                shutil.rmtree(FDSI_TRAIN_DATA, ignore_errors=True)
+                print(
+                    f"[run-all] Cleaned temporary sub-01..03 data in {FDSI_TRAIN_DATA}", flush=True
+                )
         train_arms(list(TRAINABLE_ARMS), list(SEEDS), epochs=args.epochs, verify=not args.no_verify)
         select_arms(list(TRAINABLE_ARMS))
         sub04 = evaluate_sub04_open_loop(list(ALL_ARMS))
