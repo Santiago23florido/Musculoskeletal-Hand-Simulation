@@ -58,7 +58,7 @@ export PYTHONUNBUFFERED=1
 
 python -m benchmarks.pareto_mc.embc_velocity run-all \
     --tmp-dir "$TMP_FDSI" \
-    --dl-workers 16 \
+    --dl-workers 1 \
     --workers 4 \
     --threads 2 \
     --epochs 5

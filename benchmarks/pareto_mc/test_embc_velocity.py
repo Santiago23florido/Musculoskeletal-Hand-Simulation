@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import math
+import urllib.error
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,6 +18,7 @@ from benchmarks.pareto_mc.embc_velocity import (
     DT_BATCH,
     VelocityContextHead,
     VelocityContextLikelihood,
+    _download_zenodo_file,
     _fdsi_member_relpath,
     _should_extract_fdsi_member,
     compute_kinematics,
@@ -184,3 +189,52 @@ def test_selective_zenodo_extractor_forbids_sub05_and_bulk_outputs():
         == "data/sub-01/noisy/x_emg.npz"
     )
     assert _fdsi_member_relpath("data/sub-01/noisy/x_emg.npz") == "data/sub-01/noisy/x_emg.npz"
+
+
+def test_zenodo_single_stream_resume_and_429_retry(tmp_path, monkeypatch):
+    payload = b"0123456789abcdef" * 1024
+    digest = hashlib.md5(payload).hexdigest()
+    meta = json.dumps(
+        {
+            "files": [
+                {
+                    "key": "dummy.zip",
+                    "size": len(payload),
+                    "checksum": f"md5:{digest}",
+                    "links": {"self": "https://zenodo.org/files/dummy.zip"},
+                }
+            ]
+        }
+    ).encode()
+    calls = {"stream": 0}
+
+    class _Resp(io.BytesIO):
+        def __init__(self, data: bytes, status: int = 200):
+            super().__init__(data)
+            self.status = status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=60):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "/api/records/" in url:
+            return _Resp(meta, 200)
+        calls["stream"] += 1
+        if calls["stream"] == 1:
+            # Deliver first half then drop stream
+            return _Resp(payload[: len(payload) // 2], 200)
+        if calls["stream"] == 2:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+        rng = req.get_header("Range")
+        assert rng == f"bytes={len(payload) // 2}-{len(payload) - 1}"
+        return _Resp(payload[len(payload) // 2 :], 206)
+
+    monkeypatch.setattr("benchmarks.pareto_mc.embc_velocity.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("benchmarks.pareto_mc.embc_velocity.time.sleep", lambda _s: None)
+    out = _download_zenodo_file("999", tmp_path)
+    assert out.read_bytes() == payload
+    assert calls["stream"] == 3

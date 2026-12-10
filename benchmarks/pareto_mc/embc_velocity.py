@@ -39,10 +39,11 @@ import math
 import os
 import shutil
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -631,18 +632,36 @@ def _should_extract_fdsi_member(archive_key: str, member_name: str) -> bool:
     return False
 
 
-def _download_zenodo_file(record_id: str, tmp_dir: Path, workers: int = 16) -> Path:
-    """Download and MD5-verify a Zenodo archive into node-local tmp_dir."""
+def _download_zenodo_file(record_id: str, tmp_dir: Path, workers: int = 1) -> Path:
+    """Download and MD5-verify a Zenodo archive via a single resumable HTTP stream.
+
+    Using a single streaming request avoids Zenodo's per-IP request-rate limit (HTTP 429)
+    while saturating cluster bandwidth (~100+ MB/s) and keeping peak /tmp usage minimal.
+    """
     import hashlib
     import http.client
 
-    with urllib.request.urlopen(f"https://zenodo.org/api/records/{record_id}", timeout=60) as resp:
-        record = json.load(resp)
+    _ = workers  # Retained for CLI compatibility; single stream avoids Zenodo HTTP 429.
+    req_meta = urllib.request.Request(
+        f"https://zenodo.org/api/records/{record_id}",
+        headers={"User-Agent": "Musculoskeletal-Hand-Simulation/1.0"},
+    )
+    for attempt in range(6):
+        try:
+            with urllib.request.urlopen(req_meta, timeout=60) as resp:
+                record = json.load(resp)
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == 5:
+                raise
+            wait_s = int(exc.headers.get("Retry-After", 0)) if exc.headers else 0
+            time.sleep(max(wait_s, 5 * (attempt + 1)))
+
     entry = record["files"][0]
     filename = Path(entry["key"]).name
+    total_bytes = int(entry["size"])
     archive = tmp_dir / filename
     algorithm, expected = entry["checksum"].split(":", 1)
-    chunk_bytes = 32 * 1024 * 1024
 
     def _digest(path: Path) -> str:
         h = hashlib.new(algorithm)
@@ -651,62 +670,84 @@ def _download_zenodo_file(record_id: str, tmp_dir: Path, workers: int = 16) -> P
                 h.update(blk)
         return h.hexdigest()
 
-    if (
-        archive.exists()
-        and archive.stat().st_size == entry["size"]
-        and _digest(archive) == expected
-    ):
+    if archive.exists() and archive.stat().st_size == total_bytes and _digest(archive) == expected:
         print(f"[fetch] {filename} already verified in {tmp_dir}", flush=True)
         return archive
 
-    parts = tmp_dir / f"{filename}.parts"
-    parts.mkdir(parents=True, exist_ok=True)
-    starts = list(range(0, entry["size"], chunk_bytes))
-
-    def _fetch(start: int) -> Path:
-        end = min(entry["size"], start + chunk_bytes) - 1
-        part = parts / str(start)
-        if part.exists() and part.stat().st_size == end - start + 1:
-            return part
-        for attempt in range(4):
-            try:
-                offset = part.stat().st_size if part.exists() else 0
-                if offset == end - start + 1:
-                    return part
-                req = urllib.request.Request(
-                    entry["links"]["self"], headers={"Range": f"bytes={start + offset}-{end}"}
-                )
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    if r.status != 206:
-                        raise ValueError(f"Expected HTTP 206, got {r.status}")
-                    with part.open("ab") as fh:
-                        for blk in iter(lambda: r.read(1024 * 1024), b""):
-                            fh.write(blk)
-                if part.stat().st_size == end - start + 1:
-                    return part
-            except (OSError, ValueError, http.client.HTTPException):
-                if attempt == 3:
-                    raise
-                time.sleep(2 ** (attempt + 1))
-        return part
+    part = tmp_dir / f"{filename}.part"
+    if part.exists() and part.stat().st_size > total_bytes:
+        part.unlink()
 
     t0 = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(_fetch, s) for s in starts]
-        for done, fut in enumerate(as_completed(futs), 1):
-            fut.result()
-            if done % 50 == 0 or done == len(starts):
-                dt_s = time.perf_counter() - t0
-                print(f"[fetch] {filename}: {done}/{len(starts)} chunks ({dt_s:.0f}s)", flush=True)
-    with archive.open("wb") as out_fh:
-        for s in starts:
-            with (parts / str(s)).open("rb") as part_fh:
-                shutil.copyfileobj(part_fh, out_fh, length=4 * 1024 * 1024)
-    shutil.rmtree(parts, ignore_errors=True)
+    report_step = 512 * 1024 * 1024
+    next_report = report_step
+    for attempt in range(8):
+        offset = part.stat().st_size if part.exists() else 0
+        if offset == total_bytes:
+            break
+        headers = {"User-Agent": "Musculoskeletal-Hand-Simulation/1.0"}
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-{total_bytes - 1}"
+        req = urllib.request.Request(entry["links"]["self"], headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r:
+                if offset > 0 and r.status == 200:
+                    offset = 0
+                    mode = "wb"
+                elif offset > 0 and r.status != 206:
+                    raise ValueError(f"Expected HTTP 206 on resume, got {r.status}")
+                else:
+                    mode = "ab" if offset > 0 else "wb"
+                with part.open(mode) as fh:
+                    while True:
+                        blk = r.read(4 * 1024 * 1024)
+                        if not blk:
+                            break
+                        fh.write(blk)
+                        offset += len(blk)
+                        if offset >= next_report or offset == total_bytes:
+                            dt_s = max(time.perf_counter() - t0, 1e-6)
+                            mb_s = (offset / (1024 * 1024)) / dt_s
+                            print(
+                                f"[fetch] {filename}: {offset / 1e9:.2f}/{total_bytes / 1e9:.2f} GB"
+                                f" ({dt_s:.0f}s, {mb_s:.1f} MB/s)",
+                                flush=True,
+                            )
+                            while next_report <= offset:
+                                next_report += report_step
+            if part.exists() and part.stat().st_size == total_bytes:
+                break
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == 7:
+                raise
+            wait_s = int(exc.headers.get("Retry-After", 0)) if exc.headers else 0
+            delay = max(wait_s, min(90, 10 * (attempt + 1)))
+            print(
+                f"[fetch] {filename} HTTP {exc.code}; retrying in {delay}s "
+                f"(attempt {attempt + 1}/8)",
+                flush=True,
+            )
+            time.sleep(delay)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            if attempt == 7:
+                raise
+            delay = min(60, 4 * (attempt + 1))
+            print(
+                f"[fetch] {filename} stream interrupted ({exc}); resuming in {delay}s",
+                flush=True,
+            )
+            time.sleep(delay)
+
+    if not part.exists() or part.stat().st_size != total_bytes:
+        raise ValueError(
+            f"Incomplete download for {filename}: "
+            f"{part.stat().st_size if part.exists() else 0}/{total_bytes}"
+        )
+    part.replace(archive)
     if _digest(archive) != expected:
         archive.unlink(missing_ok=True)
         raise ValueError(f"Checksum mismatch for {filename}")
-    print(f"[fetch] {filename} verified ({entry['size'] / 1e9:.2f} GB)", flush=True)
+    print(f"[fetch] {filename} verified ({total_bytes / 1e9:.2f} GB)", flush=True)
     return archive
 
 
@@ -1747,7 +1788,7 @@ def main(argv=None):
 
     fe = sub.add_parser("fetch-fdsi-train", help="Fetch sub-01..03 from Zenodo via /tmp on cluster")
     fe.add_argument("--tmp-dir", type=Path, default=Path("/tmp/ensta_santiago_fdsi"))
-    fe.add_argument("--workers", type=int, default=16)
+    fe.add_argument("--workers", type=int, default=1)
 
     bd = sub.add_parser(
         "build-cluster-dataset", help="Generate neutral 180+20+20 bundle on cluster"
@@ -1779,7 +1820,7 @@ def main(argv=None):
 
     ra = sub.add_parser("run-all", help="Run full cluster-native Step 1 pipeline end to end")
     ra.add_argument("--tmp-dir", type=Path, default=Path("/tmp/ensta_santiago_fdsi"))
-    ra.add_argument("--dl-workers", type=int, default=16)
+    ra.add_argument("--dl-workers", type=int, default=1)
     ra.add_argument("--workers", type=int, default=4)
     ra.add_argument("--threads", type=int, default=2)
     ra.add_argument("--epochs", type=int, default=CLUSTER_EPOCHS)
