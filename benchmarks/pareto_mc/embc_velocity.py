@@ -1002,23 +1002,33 @@ def _rollout_bundle_task(arguments) -> dict:
     return meta
 
 
-def build_cluster_dataset(*, workers: int = 4, threads: int = 2) -> dict:
-    """Generate 180 neutral train trajectories + 20 val + 20 final_val directly on cluster."""
+def build_cluster_dataset(
+    *,
+    workers: int = 4,
+    threads: int = 2,
+    splits: tuple[str, ...] = ("training", "validation", "final_validation"),
+) -> dict:
+    """Generate requested trajectory splits directly on cluster (default: 180+20+20)."""
     if MANIFEST_PATH.exists():
-        return read(MANIFEST_PATH)
+        manifest = read(MANIFEST_PATH)
+        if all(manifest.get("splits", {}).get(s) for s in splits):
+            return manifest
 
     tasks = []
     # Neutral training pool on sub-01..03 (60 x 3 = 180 trajectories)
-    for case in records(TRAIN):
-        tasks.append(("training", "pareto_open", case, "pareto_open", 0, True, threads))
-        tasks.append(("training", "l2_seed0_mem", case, "l2", 0, False, threads))
-        tasks.append(("training", "l2_seed2_nomem", case, "l2", 2, True, threads))
+    if "training" in splits:
+        for case in records(TRAIN):
+            tasks.append(("training", "pareto_open", case, "pareto_open", 0, True, threads))
+            tasks.append(("training", "l2_seed0_mem", case, "l2", 0, False, threads))
+            tasks.append(("training", "l2_seed2_nomem", case, "l2", 2, True, threads))
     # Validation pool on sub-04 for epoch selection & TPE (20 trajectories)
-    for case in records(VALIDATION):
-        tasks.append(("validation", "l2_seed0_mem", case, "l2", 0, False, threads))
+    if "validation" in splits:
+        for case in records(VALIDATION):
+            tasks.append(("validation", "l2_seed0_mem", case, "l2", 0, False, threads))
     # Sealed open-loop test candidates on sub-04 (20 trajectories, L2 seed2 standard)
-    for case in records(VALIDATION):
-        tasks.append(("final_validation", "l2_seed2_mem", case, "l2", 2, False, threads))
+    if "final_validation" in splits:
+        for case in records(VALIDATION):
+            tasks.append(("final_validation", "l2_seed2_mem", case, "l2", 2, False, threads))
 
     entries: dict[str, dict] = {}
     t0 = time.perf_counter()
@@ -1045,6 +1055,8 @@ def build_cluster_dataset(*, workers: int = 4, threads: int = 2) -> dict:
         },
         entries=entries,
     )
+    if MANIFEST_PATH.exists():
+        MANIFEST_PATH.unlink()
     write_new(MANIFEST_PATH, manifest)
     return manifest
 
@@ -1168,9 +1180,6 @@ def train_arms(
     epochs: int = CLUSTER_EPOCHS,
     verify: bool = True,
 ) -> None:
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU required for Step 1 training")
-    manifest = read(MANIFEST_PATH)
     pending = [
         (arm, seed)
         for arm in arms
@@ -1180,6 +1189,9 @@ def train_arms(
     if not pending:
         print("[train] All requested arms/seeds already complete.", flush=True)
         return
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU required for Step 1 training")
+    manifest = read(MANIFEST_PATH)
 
     train_data = _preload_split(manifest, "training", verify=verify)
     val_data = _preload_split(manifest, "validation", verify=verify)
@@ -1242,6 +1254,18 @@ def train_arms(
 
 def select_arms(arms: list[str]) -> dict:
     """TPE (threshold, strength) selection strictly on sub-04 validation."""
+    results = {}
+    pending = []
+    for arm in arms:
+        sel_path = FOLDER / "models" / arm / "selected.json"
+        if sel_path.exists():
+            results[arm] = read(sel_path)
+        else:
+            pending.append(arm)
+    if not pending:
+        print("[select] All requested arms already selected.", flush=True)
+        return results
+
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -1251,13 +1275,9 @@ def select_arms(arms: list[str]) -> dict:
     baseline_precision = read(OUTPUT / "L0/validation/summary.json")["precision_pct"]
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    results = {}
-    for arm in arms:
+    for arm in pending:
         folder = FOLDER / "models" / arm
         sel_path = folder / "selected.json"
-        if sel_path.exists():
-            results[arm] = read(sel_path)
-            continue
         models = [load_velocity_model(folder / f"seed{s}/model.pt") for s in SEEDS]
         arm_logits = [[predict_velocity(m, ev, q, device) for ev, q in val_data] for m in models]
 
@@ -1321,6 +1341,7 @@ def select_arms(arms: list[str]) -> dict:
 # --------------------------------------------------------------------------------------
 
 
+@torch.no_grad()
 def _predict_ref_p2(model, events: dict, q: np.ndarray, device: str) -> np.ndarray:
     from .context_c4 import chunk_tensors, chunks
 
@@ -1856,20 +1877,29 @@ def main(argv=None):
     elif args.command == "profile-latency":
         profile_step1_latency(threads=args.threads)
     elif args.command == "run-all":
-        needs_bundle = (
-            any(
-                not (FOLDER / "models" / arm / f"seed{s}/complete.json").exists()
-                for arm in TRAINABLE_ARMS
-                for s in SEEDS
-            )
-            or any(
-                not (FOLDER / "models" / arm / "selected.json").exists() for arm in TRAINABLE_ARMS
-            )
-            or not (FOLDER / "sub04_open_loop_analysis.json").exists()
+        needs_train = any(
+            not (FOLDER / "models" / arm / f"seed{s}/complete.json").exists()
+            for arm in TRAINABLE_ARMS
+            for s in SEEDS
         )
-        if needs_bundle:
+        needs_select = any(
+            not (FOLDER / "models" / arm / "selected.json").exists() for arm in TRAINABLE_ARMS
+        )
+        needs_sub04 = not (FOLDER / "sub04_open_loop_analysis.json").exists()
+        needed_splits: list[str] = []
+        if needs_train:
+            needed_splits.append("training")
+        if needs_train or needs_select:
+            needed_splits.append("validation")
+        if needs_sub04:
+            needed_splits.append("final_validation")
+
+        if needs_train:
             fetch_fdsi_train(tmp_dir=args.tmp_dir, workers=args.dl_workers)
-            build_cluster_dataset(workers=args.workers, threads=args.threads)
+        if needed_splits:
+            build_cluster_dataset(
+                workers=args.workers, threads=args.threads, splits=tuple(needed_splits)
+            )
             if FDSI_TRAIN_DATA != DATA and FDSI_TRAIN_DATA.exists():
                 shutil.rmtree(FDSI_TRAIN_DATA, ignore_errors=True)
                 print(

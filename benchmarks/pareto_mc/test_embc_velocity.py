@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from benchmarks.pareto_mc.context_c4 import ContextLikelihood
 from benchmarks.pareto_mc.embc_velocity import (
     ARM_SPECS,
     BATCH,
@@ -20,6 +21,7 @@ from benchmarks.pareto_mc.embc_velocity import (
     VelocityContextLikelihood,
     _download_zenodo_file,
     _fdsi_member_relpath,
+    _predict_ref_p2,
     _should_extract_fdsi_member,
     compute_kinematics,
     predict_velocity,
@@ -238,3 +240,12 @@ def test_zenodo_single_stream_resume_and_429_retry(tmp_path, monkeypatch):
     out = _download_zenodo_file("999", tmp_path)
     assert out.read_bytes() == payload
     assert calls["stream"] == 3
+
+
+def test_predict_ref_p2_runs_under_no_grad():
+    events, q = _synthetic_events(n_units=2, n_batches=6, seed=1)
+    model = ContextLikelihood("setrec", features=24)
+    assert any(p.requires_grad for p in model.parameters())
+    logits = _predict_ref_p2(model, events, q, device="cpu")
+    assert logits.shape == (len(events["time"]),)
+    assert logits.dtype == np.float32
