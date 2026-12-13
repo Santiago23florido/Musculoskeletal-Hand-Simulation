@@ -1184,3 +1184,68 @@ calibración isométrica + 80 s de movimiento + 5 s de reposo, a 20 y 30 dB SNR 
   empataron (~71 %, +13 pp sobre Pareto), señalando el límite de extrapolación en velocidad del GRU.
 
 Artefacto: `docs/benchmarks/pareto_mc_embc_phase2/analysis.json`.
+
+## Fase 3 en Mesogip — diagnóstico de velocidad, ablación 2×2 (`setrec_vel`) y confirmación en 6 sujetos (11–13 de diciembre de 2026)
+
+La auditoría de pesos del `setrec24` congelado (P3) reveló el mecanismo de la saturación en
+`triangular-ramp3s` (13,3°/s, semiperiodo 3 s):
+- `21:speed_1step` (`|q_t − q_{t-1}|/0,1 s`) estaba dominada por ruido (p95 de 27,6°/s en reposo) y
+  fue ignorada por la red (norma de pesos 0,396, puesto 24/25).
+- `dq_2s = q_t − q_{t-20}` era el **mayor peso de entrada del GRU** (norma 5,316), pero en `ramp3s`
+  sufre *aliasing* en las inversiones (signo invertido el 30,8 % del tiempo y magnitud 1,65× por
+  encima del rango de entrenamiento).
+
+### Paso 1 — Ablación factorial 2×2: velocidad OLS multiescala vs atención de 300 ms
+Ejecutado en `ensta-l40s01` (jobs Slurm `20409`–`20411`, `benchmarks/pareto_mc/embc_velocity.py`,
+con FDSI `sub-01..03` y el paquete de 180 trayectorias neutras en `/tmp` local del nodo, sin
+tocar `sub-05` ni módulos congelados):
+- Cuatro brazos entrenados desde cero (3 semillas × 5 épocas) sobre las mismas 180 trayectorias
+  neutras (`Pareto` + `L2 seed0` + `L2 seed2 nomem`) y calibrados por TPE solo en `sub-04`:
+  `setrec24_ctrl` (control exacto), `setrec_vel` (pendientes OLS causales 0,5 s y 2,0 s,
+  `|v_0.5s|`, aceleración 0,3 s con compresión `asinh(·/0,20)` + `FiLM([h_{t-1}, kin_t])` sin
+  retardo), `setrec_attn3` (atención a 2 lotes previos = 300 ms) y `setrec_vel_attn3` (ambos).
+- **Validación `sub-04` (`final_validation`, lazo abierto, n=124):** `setrec_vel` quedó #1 con
+  **94,59 %** (**+0,65 pp [+0,39; +0,97]** sobre `setrec24_ctrl` 93,93 %; **+0,53 pp [+0,20;
+  +0,90]** sobre P2 congelado 94,06 %; **+0,19 pp [+0,04; +0,35]** sobre `setrec_attn3` 94,39 %;
+  +2,07 pp en ciclo 1 de `ramp5s`).
+- **Diagnóstico en lazo cerrado real en NeuroMotion `conf-01..03` (`beta_max=0`, n=162):**
+  `setrec_vel` alcanzó **75,18 %** (**+1,04 pp [+0,38; +1,70]** sobre `setrec24_ctrl` 74,13 %;
+  **+2,21 pp [+1,37; +3,01]** sobre `P3 sin memoria` 72,97 %). Ampliar atención a 300 ms
+  **degradó** la transferencia OOD en lazo cerrado (`setrec_attn3` 73,52 %, −0,62 pp;
+  `setrec_vel_attn3` 72,75 %, **−1,38 pp [−2,34; −0,50]**) y se descartó definitivamente.
+- **Latencia CPU Linux (4 hilos, `sub-04 ramp5s 20 dB`, 904 lotes):** `setrec_vel` **45,43 ms**
+  mediana (p95 45,74 ms, máx. 64,22 ms; cabeza **2,58 ms**, solo +0,28 ms y +704 parámetros
+  sobre `setrec24_ctrl`).
+
+### Paso 2 — Confirmación sellada en 3 sujetos inéditos (`conf-04..06`) y cohorte combinada de 6 sujetos (`conf-01..06`)
+Ejecutado en `ensta-l40s01` (job Slurm `20413`, 2 h 12 min, `ExitCode 0:0`,
+`benchmarks/pareto_mc/embc_velocity_confirm.py`, contenedor y EMGs temporales en `/tmp`). Se
+generaron 3 sujetos virtuales inéditos (semillas `210604–210606`, 24 registros, 160 instancias,
+129 clústeres), evaluados en **lazo cerrado real** con todos los pesos y umbrales congelados
+(sellado SHA-256 previo al evaluador):
+
+| Modelo (lazo cerrado, congelado en `sub-01..04`) | `conf-04..06` (sellado, n=160) | Combinado `conf-01..06` (n=322) | `ramp10s` | `ramp5s` | `sinusoid` OOD | `ramp3s` OOD | ≥90 % (n=322) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Pareto | 57,55 % | 59,13 % | 67,86 % | 57,49 % | 54,28 % | 56,39 % | 19,25 % |
+| L2 | 68,39 % | 69,16 % | 74,50 % | 68,45 % | 62,96 % | 70,63 % | 30,43 % |
+| P3 sin memoria (`setrec24`) | 72,35 % | 72,66 % | 77,04 % | 73,94 % | 68,05 % | 71,58 % | 37,58 % |
+| `setrec24_ctrl` (neutro) | 74,26 % | 74,20 % | 79,15 % | 75,84 % | 69,56 % | 72,20 % | 39,75 % |
+| **`setrec_vel` (OLS + `asinh` + FiLM)** | **75,48 %** | **75,33 %** | **80,45 %** | **77,30 %** | **70,78 %** | **72,71 %** | **43,79 %** |
+
+- En **`conf-04..06` (estrictamente retenido)**, `setrec_vel` supera a Pareto por **+17,92 pp
+  [+15,40; +20,37]**, a L2 por **+7,08 pp [+5,43; +8,90]**, a `P3 sin memoria` por **+3,13 pp
+  [+2,33; +3,90]** y a `setrec24_ctrl` por **+1,21 pp [+0,59; +1,81]**, con ganancias
+  significativas en las 4 condiciones incluyendo `ramp3s` (**+3,43 pp [+0,53; +6,65]** sobre L2;
+  **+1,75 pp [+0,52; +2,95]** sobre `P3 sin memoria`).
+- En los **6 sujetos combinados (48 registros, 322 instancias, 247 clústeres)**, `setrec_vel`
+  supera a L2 por **+6,16 pp [+5,01; +7,42]** globales y por **+9,23 a +17,55 pp** lejos de
+  calibración (`≥20°`) en `ramp10s`/`ramp5s`/`sinusoid-0.1Hz` (reduciendo unidades perdidas en
+  37–54 %), con dispersión entre semillas 5× menor (0,96 pp frente a 4,94 pp de `P3 sin memoria`).
+  En `ramp3s` combinado, `setrec_vel` gana significativamente en `≥20°` (**+6,42 pp [+3,49;
+  +9,48]**) y unidades ≥90 % (**+8,02 pp [+3,20; +13,16]**), mientras el margen global frente a L2
+  es más ajustado (+2,08 pp [−0,07; +4,31]; **+1,13 pp [+0,06; +2,15]** sobre `P3 sin memoria`)
+  por una caída de −2,37 pp en precisión a 1,67× la velocidad máxima de entrenamiento.
+- `sub-05` se mantuvo intacto (apertura única preservada).
+
+Artefactos: `docs/benchmarks/pareto_mc_embc_phase3_step1/` y
+`docs/benchmarks/pareto_mc_embc_phase3_step2/`.
