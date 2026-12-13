@@ -109,7 +109,58 @@ threshold tuning (seed means of three trainings):
   observer, and closed-loop DAgger training alone.
 - On OOD 3-s ramps (1.67× faster than training), P3 and L2 both strongly beat
   Pareto (+13 pp) and tie with each other, showing where velocity extrapolation
-  saturates. All results remain simulated; recorded human EMG is the next step.
+  saturates under the legacy 2-s displacement feature (`dq_2s`).
+
+**Multi-scale causal velocity (`setrec_vel`) and 6-subject closed-loop
+confirmation (`conf-01..06`).** Diagnosing the `ramp3s` saturation revealed
+that legacy `dq_2s = q_t − q_{t-20}` was the largest input weight in P3's GRU
+yet inverted sign 30.8% of the time across 3-s reversals while overshooting
+training magnitude by 1.65×. A controlled 2×2 ablation on `sub-04` and
+`conf-01..03` isolated (i) replacing `[q, dq_2s]` with strictly causal
+multi-scale OLS kinematics (`0.5 s` and `2.0 s` slopes, speed magnitude
+`|v_0.5s|`, and `0.3 s` acceleration, `asinh`-compressed) plus zero-lag
+`FiLM([h_{t-1}, kin_t])` (`setrec_vel`, trained on 180 neutral trajectories),
+versus (ii) widening self-attention from 200 ms to 300 ms (`setrec_attn3`).
+On `sub-04`, `setrec_vel` won #1 (+0.65 pp [0.39, 0.97] over `setrec24_ctrl`;
++0.53 pp [0.20, 0.90] over frozen P2 `setrec24`), whereas 300-ms attention
+degraded closed-loop OOD transfer (`−0.62` to `−1.38 pp`).
+
+Frozen `setrec_vel` (selected and TPE-tuned strictly on FDSI `sub-04`, zero
+NeuroMotion tuning, `beta_max=0`) was then confirmed in **real closed loop** on
+three brand-new unseen NeuroMotion subjects (`conf-04..06`, seeds
+210604–210606, 24 recordings, 160 instances, SHA-256 sealed before scoring) and
+pooled across all **six unseen subjects (`conf-01..06`, 48 recordings, 322
+instances, 247 clusters)**:
+
+| System (closed loop, frozen on `sub-01..04`) | `conf-04..06` (sealed, n=160) | Pooled `conf-01..06` (n=322) | `ramp10s` (4°/s) | `ramp5s` (8°/s) | `sinusoid` OOD (12.6°/s) | `ramp3s` OOD (13.3°/s) | Units ≥90% (n=322) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pareto (original adaptive method) | 57.55% | 59.13% | 67.86% | 57.49% | 54.28% | 56.39% | 19.25% |
+| L2: learned decisions + filter memory | 68.39% | 69.16% | 74.50% | 68.45% | 62.96% | 70.63% | 30.43% |
+| P3 without L2 filter memory (`setrec24`) | 72.35% | 72.66% | 77.04% | 73.94% | 68.05% | 71.58% | 37.58% |
+| `setrec24_ctrl` (neutral trajectories) | 74.26% | 74.20% | 79.15% | 75.84% | 69.56% | 72.20% | 39.75% |
+| **`setrec_vel` (multi-scale OLS + FiLM)** | **75.48%** | **75.33%** | **80.45%** | **77.30%** | **70.78%** | **72.71%** | **43.79%** |
+
+- On the strictly held-out confirmatory cohort (`conf-04..06`), frozen
+  `setrec_vel` gains **+17.92 pp [15.40, 20.37]** over Pareto, **+7.08 pp
+  [5.43, 8.90]** over L2 (improving both precision +1.15 pp and recall
+  +7.86 pp), **+3.13 pp [2.33, 3.90]** over `P3 no mem`, and **+1.21 pp [0.59,
+  1.81]** over `setrec24_ctrl` — including statistically significant gains on
+  OOD `ramp3s` (+3.43 pp [0.53, 6.65] vs L2; +1.75 pp [0.52, 2.95] vs `P3 no
+  mem`).
+- Pooled across all **6 unseen subjects (48 recordings)**, `setrec_vel` beats
+  L2 by **+6.16 pp [5.01, 7.42]** globally and by **+9.23 to +17.55 pp** at
+  large postures (`far ≥20°`) across `ramp10s`, `ramp5s`, and `sinusoid-0.1Hz`
+  (cutting lost units by 37–54%), while cutting cross-seed spread 5×
+  (`0.96 pp` vs `4.94 pp` for `P3 no mem`). On pooled `ramp3s` (13.3°/s),
+  `setrec_vel` gains significantly in `far ≥20°` (+6.42 pp [3.49, 9.48]) and
+  `≥90%` units (+8.02 pp [3.20, 13.16]), while global RoA over L2 stays modest
+  (+2.08 pp [−0.07, +4.31]) due to a −2.37 pp precision trade-off at 1.67× max
+  training speed.
+- On 4-thread Linux CPU (`sub-04`, `ramp5s` 20 dB, 904 batches), `setrec_vel`
+  runs at **45.43 ms** median (`45.74 ms` p95, `64.22 ms` max; network head
+  **2.58 ms**, only +0.28 ms and +704 parameters over `setrec24_ctrl`). FDSI
+  `sub-05` was kept untouched to preserve single-opening integrity. All results
+  remain simulated; recorded human EMG is the next step.
 
 ### How the decoder works
 

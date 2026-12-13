@@ -646,3 +646,76 @@ sbatch --export=ALL,MESOGIP_VENV=$HOME/venvs/pareto-mc scripts/mesogip/04_phase2
 
 Compact summaries are archived in `docs/benchmarks/pareto_mc_embc_phase1/` and
 `docs/benchmarks/pareto_mc_embc_phase2/analysis.json`.
+
+### Phase 3: Multi-scale causal velocity (`setrec_vel`) and 6-subject confirmation
+
+Weight inspection of frozen P3 (`setrec24`) showed that legacy `21:speed_1step`
+(`|q_t − q_{t-1}|/0.1s`) was noise-dominated and ignored (input weight norm
+0.396, rank 24/25), while `dq_2s = q_t − q_{t-20}` was the largest GRU input
+weight (norm 5.316) yet inverted sign 30.8% of the time on 3-s ramp reversals
+and overshot training range by 1.65×.
+
+1. **Step 1 — 2×2 velocity vs 300-ms attention screening**
+   (`benchmarks/pareto_mc/embc_velocity.py`, Mesogip jobs `20409`–`20411`, all
+   temporary FDSI `sub-01..03` data and 180-trajectory neutral bundle kept in
+   node-local `/tmp`):
+   - Arms: `setrec24_ctrl` (1 prev batch, legacy `[q, dq_2s]`), `setrec_vel`
+     (1 prev batch, causal OLS slopes at 0.5 s & 2.0 s, `|v_0.5s|`, 0.3 s
+     acceleration with `asinh(·/0.20)` compression + zero-lag `FiLM([h_{t-1},
+     kin_t])`), `setrec_attn3` (2 prev batches = 300 ms, legacy `[q, dq_2s]`),
+     and `setrec_vel_attn3` (both), trained for 3 seeds × 5 epochs on 180
+     neutral trajectories (`Pareto + L2 seed0 + L2 seed2 nomem`) and TPE-tuned
+     strictly on `sub-04`.
+   - **`sub-04` open-loop `final_validation` (20 records, 124 instances, 3 seeds):**
+     - `setrec_vel` **94.59%** (**+0.65 pp [+0.39, +0.97]** vs `setrec24_ctrl`
+       93.93%; **+0.53 pp [+0.20, +0.90]** vs frozen P2 `setrec24_ref` 94.06%;
+       **+0.19 pp [+0.04, +0.35]** vs `setrec_attn3` 94.39%; `+2.07 pp` on
+       `ramp5s` cycle 1).
+     - Combining 300-ms attention on top of `setrec_vel` (`setrec_vel_attn3`,
+       94.43%) did not help (−0.15 pp vs `setrec_vel`).
+   - **Closed-loop diagnostic on `conf-01..03` (`beta_max=0`, 24 records, 162 instances):**
+     - `setrec_vel` **75.18%** (**+1.04 pp [+0.38, +1.70]** vs `setrec24_ctrl`
+       74.13%; **+2.21 pp [+1.37, +3.01]** vs `P3 no mem` 72.97%; **+5.25 pp
+       [+3.61, +7.00]** vs L2 69.92%).
+     - 300-ms attention degraded closed-loop OOD transfer (`setrec_attn3` 73.52%,
+       −0.62 pp vs ctrl; `setrec_vel_attn3` 72.75%, **−1.38 pp [−2.34, −0.50]**).
+   - **4-thread Linux CPU latency (`sub-04` `ramp5s` 20 dB, 904 batches):**
+     `setrec_vel` **45.43 ms** median (`45.74 ms` p95, `64.22 ms` max; `head_ms`
+     **2.58 ms**, +0.28 ms and +704 parameters over `setrec24_ctrl` 45.03 ms).
+2. **Step 2 — Preregistered sealed confirmatory cohort (`conf-04..06`) and
+   pooled 6-subject closed-loop evaluation (`conf-01..06`)**
+   (`benchmarks/pareto_mc/embc_velocity_confirm.py`, Mesogip job `20413`,
+   `2h 12m`, container & EMG scratch in `/tmp`):
+   - Three brand-new unseen NeuroMotion subjects (seeds `210604–210606`, 24
+     recordings, 160 calibrated instances, 129 clusters), zero retraining, zero
+     threshold retuning, SHA-256 sealed predictions before scoring:
+     - `conf-04..06` global RoA: Pareto **57.55%** → L2 **68.39%** → `P3 no mem`
+       **72.35%** → `setrec24_ctrl` **74.26%** → **`setrec_vel` 75.48%**
+       (**+17.92 pp [+15.40, +20.37]** vs Pareto; **+7.08 pp [+5.43, +8.90]** vs
+       L2; **+3.13 pp [+2.33, +3.90]** vs `P3 no mem`; **+1.21 pp [+0.59,
+       +1.81]** vs `setrec24_ctrl`).
+     - Statistically significant on all four conditions vs `P3 no mem` and L2,
+       including OOD `triangular-ramp3s` (**73.92%**, **+3.43 pp [+0.53, +6.65]**
+       vs L2; **+1.75 pp [+0.52, +2.95]** vs `P3 no mem`) and OOD `sinusoid-0.1Hz`
+       (**70.77%**, **+9.04 pp [+5.75, +12.91]** vs L2).
+   - **Pooled 6-subject unseen cohort (`conf-01..06`, 48 recordings, 322 instances, 247 clusters):**
+     - Global RoA: Pareto **59.13%** → L2 **69.16%** → `P3 no mem` **72.66%** →
+       `setrec24_ctrl` **74.20%** → **`setrec_vel` 75.33%** (**+16.20 pp**,
+       **+6.16 pp [+5.01, +7.42]** vs L2, **+2.67 pp [+2.12, +3.23]** vs
+       `P3 no mem`, **+1.13 pp [+0.70, +1.56]** vs `setrec24_ctrl`), with 5×
+       tighter seed range (`75.86 / 74.90 / 75.22%`, `0.96 pp` vs `4.94 pp` for
+       `P3 no mem`) and `≥90%` units rising from 30.43% (L2) to **43.79%**.
+     - Away-from-calibration (`far ≥20°`) gains of `setrec_vel` over L2:
+       **+9.23 pp** (`ramp10s`), **+15.47 pp** (`ramp5s`), **+17.55 pp**
+       (`sinusoid-0.1Hz`), and **+6.42 pp [+3.49, +9.48]** (`ramp3s`), with
+       pooled global `ramp3s` RoA at **72.71%** (+2.08 pp [−0.07, +4.31] vs L2;
+       **+1.13 pp [+0.06, +2.15]** vs `P3 no mem`; +8.02 pp `≥90%` units).
+
+```bash
+# Phase 3 Step 1 & Step 2 on Mesogip (node-local /tmp, zero sub-05 reopening)
+sbatch scripts/mesogip/06_phase3_step1_velocity.sbatch
+sbatch scripts/mesogip/07_phase3_step2_confirm.sbatch
+```
+
+Compact summaries are archived in `docs/benchmarks/pareto_mc_embc_phase3_step1/`
+and `docs/benchmarks/pareto_mc_embc_phase3_step2/`.

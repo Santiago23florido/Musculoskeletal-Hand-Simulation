@@ -1,0 +1,47 @@
+{
+  "measured_at_utc": "2026-12-13T16:47:31.880500+00:00",
+  "threads": 4,
+  "record": "sub-04_ramp5s_20dB",
+  "arms": {
+    "setrec24_ctrl": {
+      "parameters": 32065,
+      "batches": 904,
+      "total_median_ms": 45.02882738597691,
+      "total_p95_ms": 45.531047065742314,
+      "total_max_ms": 67.53540737554431,
+      "decide_median_ms": 5.018087336793542,
+      "head_median_ms": 2.300371415913105,
+      "head_p95_ms": 2.621636190451681
+    },
+    "setrec_vel": {
+      "parameters": 32769,
+      "batches": 904,
+      "total_median_ms": 45.42857455089688,
+      "total_p95_ms": 45.74352307245135,
+      "total_max_ms": 64.21617697924376,
+      "decide_median_ms": 5.35445986315608,
+      "head_median_ms": 2.5758021511137486,
+      "head_p95_ms": 2.830030722543597
+    },
+    "setrec_attn3": {
+      "parameters": 32081,
+      "batches": 904,
+      "total_median_ms": 45.732968021184206,
+      "total_p95_ms": 46.03419124614447,
+      "total_max_ms": 64.41019894555211,
+      "decide_median_ms": 5.701848771423101,
+      "head_median_ms": 2.9176778625696898,
+      "head_p95_ms": 3.0622336314991117
+    },
+    "setrec_vel_attn3": {
+      "parameters": 32785,
+      "batches": 904,
+      "total_median_ms": 45.41142238304019,
+      "total_p95_ms": 46.03150049224496,
+      "total_max_ms": 61.904876958578825,
+      "decide_median_ms": 5.427619908004999,
+      "head_median_ms": 2.7375156059861183,
+      "head_p95_ms": 3.1740225851535797
+    }
+  }
+}
